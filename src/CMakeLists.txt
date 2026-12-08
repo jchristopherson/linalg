@@ -109,6 +109,10 @@ set(LINALG_SOURCES
 list(APPEND LINALG_SOURCES ${QRUPDATE_SOURCES})
 set(LINALG_SOURCES ${LINALG_SOURCES} PARENT_SCOPE)
 
+# OpenMP is required: the sparse matvec, level-scheduled triangular solves,
+# and GMRES reductions are parallelized with !$omp directives.
+find_package(OpenMP REQUIRED COMPONENTS Fortran)
+
 add_library(${PROJECT_NAME} ${LINALG_SOURCES})
 target_link_libraries(
     ${PROJECT_NAME}
@@ -116,12 +120,8 @@ target_link_libraries(
     ${BLAS_LIBRARIES}
     ${LAPACK_LIBRARIES}
     ${ARPACK_LIBRARIES}
+    OpenMP::OpenMP_Fortran
 )
-
-# OpenMP is required: the sparse matvec, level-scheduled triangular solves,
-# and GMRES reductions are parallelized with !$omp directives.
-find_package(OpenMP REQUIRED COMPONENTS Fortran)
-target_link_libraries(${PROJECT_NAME} PUBLIC OpenMP::OpenMP_Fortran)
 
 set_target_properties(
     ${PROJECT_NAME}

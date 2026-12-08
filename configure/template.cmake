@@ -2,6 +2,10 @@
 
 include(CMakeFindDependencyMacro)
 
+if(NOT TARGET OpenMP::OpenMP_Fortran)
+  find_dependency(OpenMP COMPONENTS Fortran)
+endif()
+
 # The exported targets reference these dependencies by their unqualified target
 # names, so the packages defining them must be loaded first
 if(NOT TARGET arpack)

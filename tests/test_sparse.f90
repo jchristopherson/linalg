@@ -789,6 +789,54 @@ function test_csr_sparse_direct_complete() result(rst)
 end function
 
 ! ------------------------------------------------------------------------------
+function test_csr_sparse_lu_pivoting() result(rst)
+    !! Checks the sparse LU path on a zero-diagonal matrix that requires row
+    !! pivoting, an arrow matrix whose fill comes from its dense first row, a
+    !! badly scaled tridiagonal system like those from micrometer-scale
+    !! electrostatics, and a singular matrix that must yield NaNs.
+    use ieee_arithmetic, only : ieee_is_nan
+    logical :: rst
+        !! True if every solution and singularity check is correct.
+    integer :: i, n
+    real(real64) :: arrow(4,4), expected(4), rhs(4)
+    real(real64), allocatable :: tri(:,:), tri_expected(:), tri_rhs(:), solution(:)
+    type(csr_matrix) :: csr
+
+    rst = .true.
+    arrow = reshape([0.0d0, 1.0d0, 1.0d0, 1.0d0, &
+                     1.0d0, 4.0d0, 0.0d0, 0.0d0, &
+                     1.0d0, 0.0d0, 5.0d0, 0.0d0, &
+                     1.0d0, 0.0d0, 0.0d0, 6.0d0], [4, 4])
+    expected = [1.0d0, 2.0d0, 3.0d0, 4.0d0]
+    rhs = matmul(arrow, expected)
+    csr = dense_to_csr(arrow)
+    solution = sparse_direct_solve(csr, rhs)
+    rst = assert(solution, expected, tol = 1.0d-12) .and. rst
+
+    ! Tridiagonal system with entries near 1e-6, as in micrometer-scale models
+    n = 200
+    allocate(tri(n,n), source = 0.0d0)
+    do i = 1, n
+        tri(i,i) = 2.0d-6
+        if (i < n) then
+            tri(i,i+1) = -1.0d-6
+            tri(i+1,i) = -1.0d-6
+        end if
+    end do
+    tri_expected = [(real(i, real64), i = 1, n)]
+    tri_rhs = matmul(tri, tri_expected)
+    csr = dense_to_csr(tri)
+    solution = sparse_direct_solve(csr, tri_rhs)
+    rst = assert(solution, tri_expected, tol = 1.0d-8) .and. rst
+    rst = norm2(tri_rhs - matmul(tri, solution)) <= 1.0d-12 * norm2(tri_rhs) .and. rst
+
+    csr = dense_to_csr(reshape([1.0d0, 2.0d0, 2.0d0, 4.0d0], [2, 2]))
+    solution = sparse_direct_solve(csr, [1.0d0, 2.0d0])
+    rst = all(ieee_is_nan(solution)) .and. rst
+    if (.not.rst) print '(A)', 'Test Failed: Sparse LU Pivoting'
+end function
+
+! ------------------------------------------------------------------------------
 subroutine csr_solver_fixture(csr, factors, upper_rows, rhs)
     !! Builds an independent nonsymmetric system and its exact triangular
     !! factors without calling any of the factorization routines under test.

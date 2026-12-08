@@ -18,6 +18,9 @@ module linalg_sparse_kernels
     public :: triangular_schedule
     public :: msr_schedule_arrays
     public :: msr_lu_solve_scheduled
+    public :: sparse_lu_factors
+    public :: sparse_lu_factor
+    public :: sparse_lu_solve
 
     ! Levels with fewer rows than this are solved serially, since a thread
     ! team costs more than the work it would divide.
@@ -35,6 +38,29 @@ module linalg_sparse_kernels
             !! Start of each backward level within BWD_ROWS; NLEV+1 entries.
         integer, allocatable, dimension(:) :: bwd_rows
             !! Row indices grouped by backward level, in ascending order.
+    end type
+
+    type :: sparse_lu_factors
+        !! Sparse LU factors of a square matrix satisfying P*A = L*U, where P
+        !! is the row permutation chosen by pivoting. Both factors are indexed
+        !! by pivot step, so row I of A corresponds to step PIVOT_STEP(I).
+        integer :: n = 0
+            !! The order of the factored matrix.
+        integer, allocatable, dimension(:) :: pivot_step
+            !! The pivot step at which each original row was eliminated.
+        integer, allocatable, dimension(:) :: l_ptr
+            !! Start of each column of L within L_ROWS and L_VALUES; N+1 entries.
+            !! The first entry of each column is the implicit unit diagonal.
+        integer, allocatable, dimension(:) :: l_rows
+            !! The pivot step of each stored L entry.
+        real(real64), allocatable, dimension(:) :: l_values
+            !! The stored L entries, with each column's unit diagonal included.
+        integer, allocatable, dimension(:) :: u_ptr
+            !! Start of each column of U within U_ROWS and U_VALUES; N+1 entries.
+        integer, allocatable, dimension(:) :: u_rows
+            !! The pivot step of each stored U entry, all at or above the diagonal.
+        real(real64), allocatable, dimension(:) :: u_values
+            !! The stored U entries; the diagonal is the last entry of each column.
     end type
 contains
 
@@ -983,6 +1009,242 @@ pure subroutine reserve_store(sc, sv, needed)
     tv(:size(sv)) = sv
     call move_alloc(tc, sc)
     call move_alloc(tv, sv)
+end subroutine
+
+! ------------------------------------------------------------------------------
+pure subroutine sparse_lu_factor(n, av, ac, ai, pivot_tol, factors, flag)
+    !! Factors a square CSR matrix with left-looking (Gilbert-Peierls) sparse
+    !! LU and threshold partial pivoting. Each column is formed by a sparse
+    !! triangular solve against the L columns already computed. A depth-first
+    !! search finds that solve's nonzero pattern, so the work follows the true
+    !! fill rather than N^2. Columns are taken in their natural order, so
+    !! fill depends on how the matrix is ordered.
+    integer, intent(in) :: n
+        !! The order of the square matrix.
+    real(real64), intent(in), dimension(:) :: av
+        !! The nonzero values of the CSR matrix.
+    integer, intent(in), dimension(:) :: ac
+        !! The column index of each nonzero value.
+    integer, intent(in), dimension(:) :: ai
+        !! The N+1 row pointers of the CSR matrix.
+    real(real64), intent(in) :: pivot_tol
+        !! Threshold in (0,1]. The diagonal is accepted as the pivot when its
+        !! magnitude is at least PIVOT_TOL times the largest candidate; 1
+        !! gives full partial pivoting.
+    type(sparse_lu_factors), intent(out) :: factors
+        !! The computed factors, valid when FLAG is zero.
+    integer, intent(out) :: flag
+        !! Zero on success. Otherwise, the pivot step with no nonzero
+        !! candidate, which indicates a singular matrix.
+
+    ! Local Variables
+    integer :: k, p, q, i, j, jp, t, top, head, child, nzl, nzu, pivot_row, nnz, cap
+    integer, allocatable, dimension(:) :: cp, cr, next, pinv, xi, stack, pstack, &
+        mark, lr, ur
+    real(real64), allocatable, dimension(:) :: cv, x, lv, uv
+    real(real64) :: amax, pivot
+
+    ! Initialization
+    flag = 0
+    nnz = ai(n+1) - 1
+
+    ! Transpose to column storage, since left-looking elimination reads columns.
+    ! Row indices within each column come out ascending.
+    allocate(cp(n+1), source = 0)
+    allocate(cr(nnz), source = 0)
+    allocate(cv(nnz), source = 0.0d0)
+    allocate(next(n), source = 0)
+    do p = 1, nnz
+        cp(ac(p) + 1) = cp(ac(p) + 1) + 1
+    end do
+    cp(1) = 1
+    do j = 1, n
+        cp(j+1) = cp(j+1) + cp(j)
+    end do
+    next = cp(1:n)
+    do i = 1, n
+        do p = ai(i), ai(i+1) - 1
+            j = ac(p)
+            q = next(j)
+            cr(q) = i
+            cv(q) = av(p)
+            next(j) = q + 1
+        end do
+    end do
+
+    ! Work arrays. PINV maps each original row to its pivot step, or zero
+    ! while the row is unpivoted. X is the dense work vector for one column.
+    allocate(pinv(n), xi(n), stack(n), pstack(n), mark(n), source = 0)
+    allocate(x(n), source = 0.0d0)
+    allocate(factors%l_ptr(n+1), factors%u_ptr(n+1), source = 0)
+    cap = nnz + n + 1
+    allocate(lr(cap), ur(cap), source = 0)
+    allocate(lv(cap), uv(cap), source = 0.0d0)
+    nzl = 0
+    nzu = 0
+
+    do k = 1, n
+        factors%l_ptr(k) = nzl + 1
+        factors%u_ptr(k) = nzu + 1
+        ! A column adds at most N+1 entries to each factor
+        call reserve_store(lr, lv, nzl + n + 1)
+        call reserve_store(ur, uv, nzu + n + 1)
+
+        ! Symbolic phase. A depth-first search from each nonzero of column K
+        ! through the computed L columns yields the reach in XI(TOP:N), in
+        ! topological order. Marks equal to K flag nodes already visited.
+        top = n + 1
+        do p = cp(k), cp(k+1) - 1
+            i = cr(p)
+            if (mark(i) == k) cycle
+            mark(i) = k
+            head = 1
+            stack(1) = i
+            pstack(1) = 0
+            if (pinv(i) > 0) pstack(1) = factors%l_ptr(pinv(i)) + 1
+            do while (head > 0)
+                j = stack(head)
+                jp = pinv(j)
+                ! Descend into the next unvisited row of this node's L column
+                if (jp > 0) then
+                    if (pstack(head) < factors%l_ptr(jp+1)) then
+                        child = lr(pstack(head))
+                        pstack(head) = pstack(head) + 1
+                        if (mark(child) /= k) then
+                            mark(child) = k
+                            head = head + 1
+                            stack(head) = child
+                            pstack(head) = 0
+                            if (pinv(child) > 0) pstack(head) = factors%l_ptr(pinv(child)) + 1
+                        end if
+                        cycle
+                    end if
+                end if
+                ! All descendants are done, so this node is final
+                top = top - 1
+                xi(top) = j
+                head = head - 1
+            end do
+        end do
+
+        ! Numeric phase. Scatter column K, then eliminate with earlier L columns
+        ! in topological order.
+        do p = cp(k), cp(k+1) - 1
+            x(cr(p)) = x(cr(p)) + cv(p)
+        end do
+        do t = top, n
+            j = xi(t)
+            jp = pinv(j)
+            if (jp == 0) cycle
+            do p = factors%l_ptr(jp) + 1, factors%l_ptr(jp+1) - 1
+                x(lr(p)) = x(lr(p)) - lv(p) * x(j)
+            end do
+        end do
+
+        ! Pivot selection: the largest candidate among unpivoted rows
+        amax = 0.0d0
+        pivot_row = 0
+        do t = top, n
+            j = xi(t)
+            if (pinv(j) /= 0) cycle
+            if (abs(x(j)) > amax) then
+                amax = abs(x(j))
+                pivot_row = j
+            end if
+        end do
+        if (pivot_row == 0) then
+            ! No nonzero candidate, or only NaN values: the matrix is singular
+            flag = k
+            return
+        end if
+        ! Keep the diagonal when it passes the threshold, which limits fill
+        if (pinv(k) == 0) then
+            if (abs(x(k)) >= pivot_tol * amax) pivot_row = k
+        end if
+        pivot = x(pivot_row)
+
+        ! U column K: entries from earlier pivot steps, then the diagonal
+        do t = top, n
+            j = xi(t)
+            jp = pinv(j)
+            if (jp == 0) cycle
+            nzu = nzu + 1
+            ur(nzu) = jp
+            uv(nzu) = x(j)
+        end do
+        nzu = nzu + 1
+        ur(nzu) = k
+        uv(nzu) = pivot
+
+        ! L column K: unit diagonal on the pivot row, then scaled multipliers.
+        ! Row indices stay in original numbering until all rows are pivoted.
+        pinv(pivot_row) = k
+        nzl = nzl + 1
+        lr(nzl) = pivot_row
+        lv(nzl) = 1.0d0
+        do t = top, n
+            j = xi(t)
+            if (pinv(j) /= 0) cycle
+            nzl = nzl + 1
+            lr(nzl) = j
+            lv(nzl) = x(j) / pivot
+        end do
+
+        ! Clear the work vector for the next column
+        x(xi(top:n)) = 0.0d0
+    end do
+
+    ! Every row is pivoted now, so L rows can switch to pivot-step numbering
+    factors%l_ptr(n+1) = nzl + 1
+    factors%u_ptr(n+1) = nzu + 1
+    do p = 1, nzl
+        lr(p) = pinv(lr(p))
+    end do
+    factors%n = n
+    factors%pivot_step = pinv
+    factors%l_rows = lr(:nzl)
+    factors%l_values = lv(:nzl)
+    factors%u_rows = ur(:nzu)
+    factors%u_values = uv(:nzu)
+end subroutine
+
+! ------------------------------------------------------------------------------
+pure subroutine sparse_lu_solve(factors, b, x)
+    !! Solves A*X = B using factors from SPARSE_LU_FACTOR. The row permutation
+    !! is applied to B, followed by a forward solve with L and a backward
+    !! solve with U, both in pivot-step order.
+    type(sparse_lu_factors), intent(in) :: factors
+        !! The LU factors of the matrix A.
+    real(real64), intent(in), dimension(:) :: b
+        !! The N-element right-hand side, not modified.
+    real(real64), intent(out), dimension(:) :: x
+        !! The N-element solution.
+
+    ! Local Variables
+    integer :: i, j, p, n
+    real(real64), allocatable, dimension(:) :: w
+
+    n = factors%n
+    allocate(w(n), source = 0.0d0)
+    do i = 1, n
+        w(factors%pivot_step(i)) = b(i)
+    end do
+
+    ! Forward solve with the unit lower factor. Entries of column J lie below J.
+    do j = 1, n
+        do p = factors%l_ptr(j) + 1, factors%l_ptr(j+1) - 1
+            w(factors%l_rows(p)) = w(factors%l_rows(p)) - factors%l_values(p) * w(j)
+        end do
+    end do
+
+    ! Backward solve with the upper factor. The diagonal ends each U column.
+    do j = n, 1, -1
+        w(j) = w(j) / factors%u_values(factors%u_ptr(j+1) - 1)
+        do p = factors%u_ptr(j), factors%u_ptr(j+1) - 2
+            w(factors%u_rows(p)) = w(factors%u_rows(p)) - factors%u_values(p) * w(j)
+        end do
+    end do
+    x = w
 end subroutine
 
 end module

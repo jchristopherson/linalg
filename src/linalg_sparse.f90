@@ -9,9 +9,10 @@ module linalg_sparse
     use linalg_linear_operators, only : linear_operator
     use linalg_sparse_kernels, only : csr_product_arrays, csr_sum_arrays, &
         csr_transpose_arrays, csr_diagonal_arrays, csr_to_msr_arrays, &
-        msr_to_csr_arrays, ilut_factor_arrays, triangular_schedule, &
+        msr_to_csr_arrays, triangular_schedule, &
         msr_schedule_arrays, msr_lu_solve_scheduled, &
-        csr_find_entry, coo_to_csr_arrays, band_to_csr_arrays
+        csr_find_entry, coo_to_csr_arrays, band_to_csr_arrays, &
+        sparse_lu_factors, sparse_lu_factor, sparse_lu_solve
     use ieee_arithmetic, only : ieee_value, ieee_quiet_nan, ieee_is_finite
     implicit none
     private
@@ -783,43 +784,42 @@ pure function validate_msr_lu(lu, ju) result(flag)
 end function
 
 function csr_solve_sparse_direct(a, b, droptol) result(x)
-    !! Legacy convenience entry point for solving the original CSR system.
-    !! ILUT builds a preconditioner and GMRES refines the full-system solution;
-    !! despite the historical name, this is not a pivoted sparse direct solver.
-    !! Detected ILUT breakdown yields NaNs; nonconvergence uses ERROR STOP.
+    !! Solves the CSR system with a native sparse LU factorization using
+    !! threshold partial pivoting, followed by one step of iterative
+    !! refinement on the residual. The refinement step reduces the error
+    !! left by pivot growth and by poorly scaled rows and columns.
+    !! Singular matrices yield NaNs; invalid input uses ERROR STOP.
     class(csr_matrix), intent(in) :: a
         !! Nonempty N-by-N real coefficient matrix in valid CSR format.
     real(real64), intent(in), dimension(:) :: b
         !! N-element right-hand side, not modified.
     real(real64), intent(in), optional :: droptol
-        !! Finite nonnegative ILUT drop threshold; default SQRT(EPSILON).
-        !! Controls the preconditioner, not final accuracy. GMRES uses its
-        !! default relative residual tolerance SQRT(EPSILON), restart length
-        !! MIN(N,50), and iteration budget 100. Use PGMRES_SOLVE for controls.
+        !! Pivot threshold in (0,1]; default 1, which is full partial
+        !! pivoting. The diagonal is kept as pivot when its magnitude is at
+        !! least this fraction of the largest candidate in its column, which
+        !! trades a little stability for less fill. The name is retained for
+        !! compatibility with existing callers.
     real(real64), allocatable, dimension(:) :: x
-        !! N-element solution of A * X = B to the GMRES residual tolerance.
-        !! Inputs are preserved; an explicitly detected breakdown yields NaNs.
+        !! N-element solution of A * X = B. Inputs are preserved; a singular
+        !! matrix yields NaNs.
 
     ! Local Variables
-    integer :: i, m, n, nnz, lfil, ierr
-    integer, allocatable, dimension(:) :: lu_ind, ju
-    real(real64), allocatable, dimension(:) :: lu_val
-    real(real64) :: dt, nan
-    type(msr_matrix) :: factors
-    
+    integer :: i, p, n, flag, ierr
+    real(real64) :: tol, s
+    real(real64), allocatable, dimension(:) :: r, dx
+    type(sparse_lu_factors) :: factors
+
     ! Initialization
     if (present(droptol)) then
-        dt = droptol
+        tol = droptol
     else
-        dt = sqrt(epsilon(dt))
+        tol = 1.0d0
     end if
-    m = size(a, 1)
-    n = size(a, 2)
-    nnz = nonzero_count(a)
+    n = size(a, 1)
     allocate(x(n))
 
     ! Input Checking
-    if (m /= n) then
+    if (n /= size(a, 2)) then
         error stop 1
     end if
     if (size(b) /= n) then
@@ -827,40 +827,30 @@ function csr_solve_sparse_direct(a, b, droptol) result(x)
     end if
     ierr = validate_csr_storage(a)
     if (ierr /= LA_NO_ERROR) error stop ierr
-    if (.not.ieee_is_finite(dt)) error stop LA_INVALID_INPUT_ERROR
-    if (dt < 0.0d0 .or. .not.all(ieee_is_finite(b))) &
+    if (.not.ieee_is_finite(tol) .or. tol <= 0.0d0 .or. tol > 1.0d0) &
         error stop LA_INVALID_INPUT_ERROR
-    do i = 1, n
-        if (all(a%values(a%row_indices(i):a%row_indices(i+1)-1) == 0.0d0)) then
-            nan = ieee_value(0.0d0, ieee_quiet_nan)
-            x = nan
-            return
-        end if
-    end do
+    if (.not.all(ieee_is_finite(b))) error stop LA_INVALID_INPUT_ERROR
 
-    ! Parameter Determination: the fill limit is the widest input row
-    lfil = 1
-    do i = 1, m
-        lfil = max(lfil, a%row_indices(i+1) - a%row_indices(i))
-    end do
-
-    ! Factorization: the native kernel sizes its own factor storage
-    call ilut_factor_arrays(n, a%values, a%column_indices, a%row_indices, &
-        lfil, dt, lu_val, lu_ind, ju, ierr)
-    if (ierr /= 0) then
-        ! Zero row (-5) or zero pivot (positive IERR): no usable factors
+    ! Factorization. A zero pivot means the matrix is singular.
+    call sparse_lu_factor(n, a%values, a%column_indices, a%row_indices, tol, &
+        factors, flag)
+    if (flag /= 0) then
         x = ieee_value(0.0d0, ieee_quiet_nan)
         return
     end if
 
-    ! Incomplete factors precondition, rather than replace, the original system.
-    factors%m = n
-    factors%n = n
-    factors%nnz = lu_ind(n+1) - 1
-    factors%values = lu_val(:factors%nnz)
-    factors%indices = lu_ind(:factors%nnz)
-    factors%values(n+1) = 0.0d0
-    x = csr_pgmres_solver(a, factors, ju, b)
+    ! Solve, then refine once: x = x + A^{-1} (b - A x)
+    call sparse_lu_solve(factors, b, x)
+    allocate(r(n), dx(n))
+    do i = 1, n
+        s = b(i)
+        do p = a%row_indices(i), a%row_indices(i+1) - 1
+            s = s - a%values(p) * x(a%column_indices(p))
+        end do
+        r(i) = s
+    end do
+    call sparse_lu_solve(factors, r, dx)
+    x = x + dx
 end function
 
 ! ******************************************************************************

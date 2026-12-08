@@ -476,6 +476,9 @@ program main
     rst = test_csr_solver_validation()
     if (.not.rst) flag = 131
 
+    rst = test_csr_sparse_lu_pivoting()
+    if (.not.rst) flag = 148
+
     rst = test_operator_gmres()
     if (.not.rst) flag = 132
 

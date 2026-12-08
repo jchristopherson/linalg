@@ -10,7 +10,7 @@
     <meta name="author" content="Jason Christopherson" >
     <link rel="icon" href="../favicon.png">
 
-    <title>pgmres &ndash; LINALG</title>
+    <title>csr_diagonal_arrays &ndash; LINALG</title>
 
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet"
           integrity="sha384-1BmE4kWBq78iYhFldvKuhfTAU6auU8tT94WrHftjDbrCEXSU1oBoqyl2QvZ6jIW3" crossorigin="anonymous">
@@ -62,8 +62,8 @@
 
     <div class="container">
   <div class="row">
-    <h1>pgmres
-      <small>Interface</small>
+    <h1>csr_diagonal_arrays
+      <small>Subroutine</small>
       
     </h1>
       <div class="container p-2 mb-4 bg-light border rounded-3">
@@ -74,21 +74,21 @@
             <li class="list-inline-item" id="statements"><i class="fa fa-list-ol"></i>
               <a data-bs-toggle="tooltip"
                  data-bs-placement="bottom" data-html="true"
-                 title=" 0.3% of total for procedures.">99 statements</a>
+                 title=" 0.1% of total for procedures.">18 statements</a>
             </li>
 
             <li class="list-inline-item" id="source-file">
               <i class="fa fa-code"></i>
-              <a href="../src/sparskit.f90"> Source File</a>
+              <a href="../src/linalg_sparse_kernels.f90"> Source File</a>
             </li>
         </ul>
       </div>
       <div class="col">
         <nav aria-label="breadcrumb">
           <ol class="breadcrumb justify-content-end mb-0">
-                <li class="breadcrumb-item"><a href='..\sourcefile\sparskit.f90.html'>sparskit.f90</a></li>
-                <li class="breadcrumb-item"><a href='..\module\sparskit.html'>sparskit</a></li>
-            <li class="breadcrumb-item active" aria-current="page">pgmres</li>
+                <li class="breadcrumb-item"><a href='..\sourcefile\linalg_sparse_kernels.f90.html'>linalg_sparse_kernels.f90</a></li>
+                <li class="breadcrumb-item"><a href='..\module\linalg_sparse_kernels.html'>linalg_sparse_kernels</a></li>
+            <li class="breadcrumb-item active" aria-current="page">csr_diagonal_arrays</li>
           </ol>
         </nav>
       </div>
@@ -127,18 +127,19 @@
   
   
 
-    <em>None</em>
 
   </div>
 
     </div>
     
     <div class="col-md-9" id='text'>
-      <h2>interface <br>
-      public pure subroutine pgmres(n, im, rhs, sol, vv, eps, maxits, iout, aa, ja, ia, alu, jlu, ju, ierr)  
-</h2>    
-
+    <h2>public pure subroutine csr_diagonal_arrays(m, n, av, ac, ai, diag)  
+</h2>
     
+
+    <p>Extracts the leading diagonal of a CSR matrix. Missing diagonal entries
+are returned as zero.</p>
+
 
     <h3>Arguments</h3>
         <table class="table table-striped varlist">
@@ -153,7 +154,22 @@
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-n~15"></span>
+              <span class="anchor" id="variable-m~133"></span>
+              integer,
+            </td>
+<td>intent(in)</td>
+              <td></td>            <td>
+              
+            </td>
+            <td>::</td>
+            <td><strong>m</strong></td>
+            <td>
+                <p>Number of rows.</p>
+            </td>
+        </tr>
+        <tr>
+            <td>
+              <span class="anchor" id="variable-n~187"></span>
               integer,
             </td>
 <td>intent(in)</td>
@@ -163,12 +179,27 @@
             <td>::</td>
             <td><strong>n</strong></td>
             <td>
-                <p>Matrix order.</p>
+                <p>Number of columns.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-im"></span>
+              <span class="anchor" id="variable-av~2"></span>
+              real(kind=real64),
+            </td>
+<td>intent(in)</td>
+              <td></td>            <td>
+              
+            </td>
+            <td>::</td>
+            <td><strong>av</strong>(:)</td>
+            <td>
+                <p>Values.</p>
+            </td>
+        </tr>
+        <tr>
+            <td>
+              <span class="anchor" id="variable-ac~18"></span>
               integer,
             </td>
 <td>intent(in)</td>
@@ -176,44 +207,29 @@
               
             </td>
             <td>::</td>
-            <td><strong>im</strong></td>
+            <td><strong>ac</strong>(:)</td>
             <td>
-                <p>Restart length for GMRES.</p>
+                <p>Column indices.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-rhs~2"></span>
-              real(kind=real64),
+              <span class="anchor" id="variable-ai~2"></span>
+              integer,
             </td>
-<td>intent(inout)</td>
+<td>intent(in)</td>
               <td></td>            <td>
               
             </td>
             <td>::</td>
-            <td><strong>rhs</strong>(n)</td>
+            <td><strong>ai</strong>(:)</td>
             <td>
-                <p>Right-hand side vector, overwritten by the solution estimate.</p>
+                <p>Row pointers.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-sol~2"></span>
-              real(kind=real64),
-            </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>sol</strong>(n)</td>
-            <td>
-                <p>Initial guess, overwritten by the final iterate.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-vv"></span>
+              <span class="anchor" id="variable-diag~8"></span>
               real(kind=real64),
             </td>
 <td>intent(out)</td>
@@ -221,171 +237,29 @@
               
             </td>
             <td>::</td>
-            <td><strong>vv</strong>(n,*)</td>
+            <td><strong>diag</strong>(:)</td>
             <td>
-                <p>Krylov subspace basis vectors.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-eps"></span>
-              real(kind=real64),
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>eps</strong></td>
-            <td>
-                <p>Convergence tolerance.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-maxits"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>maxits</strong></td>
-            <td>
-                <p>Maximum number of Krylov iterations.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-iout"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>iout</strong></td>
-            <td>
-                <p>Output level for convergence information.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-aa"></span>
-              real(kind=real64),
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>aa</strong>(*)</td>
-            <td>
-                <p>Matrix values for the linear system.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ja~16"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ja</strong>(*)</td>
-            <td>
-                <p>Column indices of the matrix.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ia~15"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ia</strong>(n+1)</td>
-            <td>
-                <p>Row pointers of the matrix.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-alu~5"></span>
-              real(kind=real64),
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>alu</strong>(*)</td>
-            <td>
-                <p>Incomplete LU factors used as a preconditioner.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-jlu~5"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>jlu</strong>(*)</td>
-            <td>
-                <p>Column indices of the ILU preconditioner.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ju~5"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ju</strong>(n)</td>
-            <td>
-                <p>Diagonal positions of the ILU preconditioner.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ierr~9"></span>
-              integer,
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ierr</strong></td>
-            <td>
-                <p>Error status indicator.</p>
+                <p>Diagonal entries, MIN(M,N) elements.</p>
             </td>
         </tr>
     </tbody>
   </table>
 
-    <h3>Description</h3>
-    <p>Solves a sparse linear system using ILUT-preconditioned GMRES.
-This routine uses the incomplete LU factors as a preconditioner and performs a Krylov iteration.</p>
     <br>
 
- </div>
-</div>
+
+    
+    
+
+    
+    
+
+
+
+    
+    
+    </div>
+  </div>
 
       <hr>
     </div> <!-- /container -->
@@ -399,7 +273,7 @@ This routine uses the incomplete LU factors as a preconditioner and performs a K
             <p class="text-end">
               Documentation generated by
               <a href="https://github.com/Fortran-FOSS-Programmers/ford">FORD</a>
- on 2026-11-05 06:48              </p>
+ on 2026-12-08 11:31              </p>
           </div>
         </div>
         <br>

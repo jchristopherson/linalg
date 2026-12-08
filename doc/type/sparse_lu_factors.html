@@ -10,7 +10,7 @@
     <meta name="author" content="Jason Christopherson" >
     <link rel="icon" href="../favicon.png">
 
-    <title>clncsr &ndash; LINALG</title>
+    <title>sparse_lu_factors &ndash; LINALG </title>
 
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet"
           integrity="sha384-1BmE4kWBq78iYhFldvKuhfTAU6auU8tT94WrHftjDbrCEXSU1oBoqyl2QvZ6jIW3" crossorigin="anonymous">
@@ -62,8 +62,8 @@
 
     <div class="container">
   <div class="row">
-    <h1>clncsr
-      <small>Interface</small>
+    <h1>sparse_lu_factors
+      <small>Derived Type</small>
       
     </h1>
       <div class="container p-2 mb-4 bg-light border rounded-3">
@@ -74,21 +74,21 @@
             <li class="list-inline-item" id="statements"><i class="fa fa-list-ol"></i>
               <a data-bs-toggle="tooltip"
                  data-bs-placement="bottom" data-html="true"
-                 title=" 0.1% of total for procedures.">45 statements</a>
+                 title="<p> 5.0% of total for derived types.</p>Including implementation: 10 statements,  0.7% of total for derived types.">10 statements</a>
             </li>
 
             <li class="list-inline-item" id="source-file">
               <i class="fa fa-code"></i>
-              <a href="../src/sparskit.f90"> Source File</a>
+              <a href="../src/linalg_sparse_kernels.f90"> Source File</a>
             </li>
         </ul>
       </div>
       <div class="col">
         <nav aria-label="breadcrumb">
           <ol class="breadcrumb justify-content-end mb-0">
-                <li class="breadcrumb-item"><a href='..\sourcefile\sparskit.f90.html'>sparskit.f90</a></li>
-                <li class="breadcrumb-item"><a href='..\module\sparskit.html'>sparskit</a></li>
-            <li class="breadcrumb-item active" aria-current="page">clncsr</li>
+                <li class="breadcrumb-item"><a href='..\sourcefile\linalg_sparse_kernels.f90.html'>linalg_sparse_kernels.f90</a></li>
+                <li class="breadcrumb-item"><a href='..\module\linalg_sparse_kernels.html'>linalg_sparse_kernels</a></li>
+            <li class="breadcrumb-item active" aria-current="page">sparse_lu_factors</li>
           </ol>
         </nav>
       </div>
@@ -107,7 +107,25 @@
       <div id="sidebar">
       <h3>Contents</h3>
   
-  
+      <div class="card mb-4">
+      <a data-bs-toggle="collapse" href="#vars-0"
+         aria-expanded="false" aria-controls="vars-0">
+         <h4 class="card-header bg-primary text-white">Variables</h4>
+      </a>
+      <div id="vars-0" class="collapse">
+        <div class="list-group list-group-flush">
+            <a class="list-group-item" href="../type/sparse_lu_factors.html#variable-l_ptr">l_ptr</a>
+            <a class="list-group-item" href="../type/sparse_lu_factors.html#variable-l_rows">l_rows</a>
+            <a class="list-group-item" href="../type/sparse_lu_factors.html#variable-l_values">l_values</a>
+            <a class="list-group-item" href="../type/sparse_lu_factors.html#variable-n~185">n</a>
+            <a class="list-group-item" href="../type/sparse_lu_factors.html#variable-pivot_step">pivot_step</a>
+            <a class="list-group-item" href="../type/sparse_lu_factors.html#variable-u_ptr">u_ptr</a>
+            <a class="list-group-item" href="../type/sparse_lu_factors.html#variable-u_rows">u_rows</a>
+            <a class="list-group-item" href="../type/sparse_lu_factors.html#variable-u_values">u_values</a>
+        </div>
+      </div>
+    </div>
+
   
   
   
@@ -127,160 +145,180 @@
   
   
 
-    <em>None</em>
 
   </div>
 
     </div>
     
     <div class="col-md-9" id='text'>
-      <h2>interface <br>
-      public pure subroutine clncsr(job, value2, nrow, a, ja, ia, indu, iwk)  
-</h2>    
+      <h2>
+        type, public :: sparse_lu_factors</h2>
+    <p>Sparse LU factors of a square matrix satisfying P<em>A = L</em>U, where P
+is the row permutation chosen by pivoting. Both factors are indexed
+by pivot step, so row I of A corresponds to step PIVOT_STEP(I).</p>
+    <br>
 
-    
-
-    <h3>Arguments</h3>
-        <table class="table table-striped varlist">
+    <section>
+    <h2>Components</h2>
+      <table class="table table-striped varlist">
     <thead>
       <tr>
         <th scope="col">Type</th>
-<th scope="col">Intent</th><th scope="col">Optional</th>        <th scope="col">Attributes</th>
+<th scope="col">Visibility</th>        <th scope="col">Attributes</th>
         <th scope="col"></th>
         <th scope="col">Name</th>
-        <th scope="col"></th>
+<th></th><th scope="col">Initial</th>        <th scope="col"></th>
     </thead>
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-job~5"></span>
+              <span class="anchor" id="variable-l_ptr"></span>
               integer,
             </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
+              <td>public,</td>
+            <td>
+              allocatable, dimension(:)
             </td>
             <td>::</td>
-            <td><strong>job</strong></td>
+            <td><strong>l_ptr</strong></td>
+                <td></td>
+                <td></td>
             <td>
-                <p>Controls cleaning and ordering behavior.</p>
+                <p>Start of each column of L within L_ROWS and L_VALUES; N+1 entries.
+The first entry of each column is the implicit unit diagonal.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-value2"></span>
+              <span class="anchor" id="variable-l_rows"></span>
               integer,
             </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
+              <td>public,</td>
+            <td>
+              allocatable, dimension(:)
             </td>
             <td>::</td>
-            <td><strong>value2</strong></td>
+            <td><strong>l_rows</strong></td>
+                <td></td>
+                <td></td>
             <td>
-                <p>Additional option controlling the cleanup strategy.</p>
+                <p>The pivot step of each stored L entry.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-nrow~6"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>nrow</strong></td>
-            <td>
-                <p>Number of rows in the matrix.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-a~18"></span>
+              <span class="anchor" id="variable-l_values"></span>
               real(kind=real64),
             </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
-              
+              <td>public,</td>
+            <td>
+              allocatable, dimension(:)
             </td>
             <td>::</td>
-            <td><strong>a</strong>(*)</td>
+            <td><strong>l_values</strong></td>
+                <td></td>
+                <td></td>
             <td>
-                <p>Matrix values, cleaned and reordered in place.</p>
+                <p>The stored L entries, with each column's unit diagonal included.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-ja~11"></span>
+              <span class="anchor" id="variable-n~185"></span>
               integer,
             </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
+              <td>public</td>
+            <td>
               
             </td>
             <td>::</td>
-            <td><strong>ja</strong>(*)</td>
+            <td><strong>n</strong></td>
+<td> =</td>
+                <td>0</td>
             <td>
-                <p>Column indices, cleaned and reordered in place.</p>
+                <p>The order of the factored matrix.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-ia~10"></span>
+              <span class="anchor" id="variable-pivot_step"></span>
               integer,
             </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
-              
+              <td>public,</td>
+            <td>
+              allocatable, dimension(:)
             </td>
             <td>::</td>
-            <td><strong>ia</strong>(*)</td>
+            <td><strong>pivot_step</strong></td>
+                <td></td>
+                <td></td>
             <td>
-                <p>Row pointers, cleaned and reordered in place.</p>
+                <p>The pivot step at which each original row was eliminated.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-indu"></span>
+              <span class="anchor" id="variable-u_ptr"></span>
               integer,
             </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
-              
+              <td>public,</td>
+            <td>
+              allocatable, dimension(:)
             </td>
             <td>::</td>
-            <td><strong>indu</strong>(*)</td>
+            <td><strong>u_ptr</strong></td>
+                <td></td>
+                <td></td>
             <td>
-                <p>Indirection array used during the cleanup process.</p>
+                <p>Start of each column of U within U_ROWS and U_VALUES; N+1 entries.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-iwk~3"></span>
+              <span class="anchor" id="variable-u_rows"></span>
               integer,
             </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
-              
+              <td>public,</td>
+            <td>
+              allocatable, dimension(:)
             </td>
             <td>::</td>
-            <td><strong>iwk</strong>(*)</td>
+            <td><strong>u_rows</strong></td>
+                <td></td>
+                <td></td>
             <td>
-                <p>Workspace array.</p>
+                <p>The pivot step of each stored U entry, all at or above the diagonal.</p>
+            </td>
+        </tr>
+        <tr>
+            <td>
+              <span class="anchor" id="variable-u_values"></span>
+              real(kind=real64),
+            </td>
+              <td>public,</td>
+            <td>
+              allocatable, dimension(:)
+            </td>
+            <td>::</td>
+            <td><strong>u_values</strong></td>
+                <td></td>
+                <td></td>
+            <td>
+                <p>The stored U entries; the diagonal is the last entry of each column.</p>
             </td>
         </tr>
     </tbody>
   </table>
 
-    <h3>Description</h3>
-    <p>Cleans up a CSR matrix by removing duplicates and sorting entries.
-The routine can optionally perform partial ordering of the structure.</p>
+    </section>
     <br>
+    
 
- </div>
-</div>
+
+
+    
+    </div>
+  </div>
 
       <hr>
     </div> <!-- /container -->
@@ -294,7 +332,7 @@ The routine can optionally perform partial ordering of the structure.</p>
             <p class="text-end">
               Documentation generated by
               <a href="https://github.com/Fortran-FOSS-Programmers/ford">FORD</a>
- on 2026-11-05 06:48              </p>
+ on 2026-12-08 11:31              </p>
           </div>
         </div>
         <br>

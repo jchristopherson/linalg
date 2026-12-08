@@ -74,7 +74,7 @@
             <li class="list-inline-item" id="statements"><i class="fa fa-list-ol"></i>
               <a data-bs-toggle="tooltip"
                  data-bs-placement="bottom" data-html="true"
-                 title="<p> 0.0% of total for procedures.</p>Including implementation: 75 statements,  0.2% of total for procedures.">3 statements</a>
+                 title="<p> 0.0% of total for procedures.</p>Including implementation: 77 statements,  0.2% of total for procedures.">3 statements</a>
             </li>
 
             <li class="list-inline-item" id="source-file">
@@ -151,7 +151,7 @@
 
         <h2>Module Procedures</h2>
             <div class="card">
-    <div class="card-header codesum"><span class="anchor" id="proc-csr_pgmres_solve"></span> <h3>private pure subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)  
+    <div class="card-header codesum"><span class="anchor" id="proc-csr_pgmres_solve"></span> <h3>private  subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)  
 </h3></div>
     <div class="card-body">
         <p>Solves A * X = B using right-preconditioned restarted GMRES, starting
@@ -171,7 +171,7 @@ is checked using the true residual of the original CSR system.</p>
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-a~87"></span>
+              <span class="anchor" id="variable-a~209"></span>
               class(<a href='..\type\csr_matrix.html'>csr_matrix</a>),
             </td>
 <td>intent(in)</td>
@@ -186,7 +186,7 @@ is checked using the true residual of the original CSR system.</p>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-lu~3"></span>
+              <span class="anchor" id="variable-lu~15"></span>
               class(<a href='..\type\msr_matrix.html'>msr_matrix</a>),
             </td>
 <td>intent(in)</td>
@@ -201,7 +201,7 @@ is checked using the true residual of the original CSR system.</p>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-ju~10"></span>
+              <span class="anchor" id="variable-ju~12"></span>
               integer,
             </td>
 <td>intent(in),</td>
@@ -216,7 +216,7 @@ is checked using the true residual of the original CSR system.</p>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-b~31"></span>
+              <span class="anchor" id="variable-b~120"></span>
               real(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -231,7 +231,7 @@ is checked using the true residual of the original CSR system.</p>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-x~14"></span>
+              <span class="anchor" id="variable-x~106"></span>
               real(kind=real64),
             </td>
 <td>intent(out),</td>
@@ -248,7 +248,7 @@ unchanged; this does not assert reentrancy of external routines.</p>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-im~3"></span>
+              <span class="anchor" id="variable-im~5"></span>
               integer,
             </td>
 <td>intent(in),</td>
@@ -258,13 +258,13 @@ unchanged; this does not assert reentrancy of external routines.</p>
             <td>::</td>
             <td><strong>im</strong></td>
             <td>
-                <p>Restart length in [1, MIN(N, 50)]; default MIN(N, 50). The upper
-bound is imposed by the bundled SPARSKIT implementation.</p>
+                <p>Restart length in [1, MIN(N, 50)]; default MIN(N, 50). The limit is
+kept for API compatibility with earlier releases.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-tol~3"></span>
+              <span class="anchor" id="variable-tol~23"></span>
               real(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -280,7 +280,7 @@ default SQRT(EPSILON). Success requires NORM2(B-A<em>X) &lt;= TOL</em>NORM2(B).<
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-maxits~3"></span>
+              <span class="anchor" id="variable-maxits~5"></span>
               integer,
             </td>
 <td>intent(in),</td>
@@ -290,13 +290,13 @@ default SQRT(EPSILON). Success requires NORM2(B-A<em>X) &lt;= TOL</em>NORM2(B).<
             <td>::</td>
             <td><strong>maxits</strong></td>
             <td>
-                <p>Positive iteration budget, default 100. SPARSKIT checks this budget
-at restart boundaries and may exceed it by up to IM-1 iterations.</p>
+                <p>Positive budget for operator products, default 100. The budget is
+checked by the native GMRES core at restart boundaries.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-iout~3"></span>
+              <span class="anchor" id="variable-iout~2"></span>
               integer,
             </td>
 <td>intent(in),</td>
@@ -306,13 +306,12 @@ at restart boundaries and may exceed it by up to IM-1 iterations.</p>
             <td>::</td>
             <td><strong>iout</strong></td>
             <td>
-                <p>Fortran output unit for iteration information. Nonpositive values
-suppress output; default zero.</p>
+                <p>Accepted for API compatibility; the native solver prints nothing.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-flag~16"></span>
+              <span class="anchor" id="variable-flag~129"></span>
               integer,
             </td>
 <td>intent(out),</td>
@@ -353,7 +352,7 @@ errors terminate with ERROR STOP, preserving the existing API.</p>
             <p class="text-end">
               Documentation generated by
               <a href="https://github.com/Fortran-FOSS-Programmers/ford">FORD</a>
- on 2026-11-05 06:48              </p>
+ on 2026-12-08 11:31              </p>
           </div>
         </div>
         <br>

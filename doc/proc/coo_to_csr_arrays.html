@@ -10,7 +10,7 @@
     <meta name="author" content="Jason Christopherson" >
     <link rel="icon" href="../favicon.png">
 
-    <title>aplb &ndash; LINALG</title>
+    <title>coo_to_csr_arrays &ndash; LINALG</title>
 
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet"
           integrity="sha384-1BmE4kWBq78iYhFldvKuhfTAU6auU8tT94WrHftjDbrCEXSU1oBoqyl2QvZ6jIW3" crossorigin="anonymous">
@@ -62,8 +62,8 @@
 
     <div class="container">
   <div class="row">
-    <h1>aplb
-      <small>Interface</small>
+    <h1>coo_to_csr_arrays
+      <small>Subroutine</small>
       
     </h1>
       <div class="container p-2 mb-4 bg-light border rounded-3">
@@ -74,21 +74,21 @@
             <li class="list-inline-item" id="statements"><i class="fa fa-list-ol"></i>
               <a data-bs-toggle="tooltip"
                  data-bs-placement="bottom" data-html="true"
-                 title=" 0.2% of total for procedures.">56 statements</a>
+                 title=" 0.1% of total for procedures.">47 statements</a>
             </li>
 
             <li class="list-inline-item" id="source-file">
               <i class="fa fa-code"></i>
-              <a href="../src/sparskit.f90"> Source File</a>
+              <a href="../src/linalg_sparse_kernels.f90"> Source File</a>
             </li>
         </ul>
       </div>
       <div class="col">
         <nav aria-label="breadcrumb">
           <ol class="breadcrumb justify-content-end mb-0">
-                <li class="breadcrumb-item"><a href='..\sourcefile\sparskit.f90.html'>sparskit.f90</a></li>
-                <li class="breadcrumb-item"><a href='..\module\sparskit.html'>sparskit</a></li>
-            <li class="breadcrumb-item active" aria-current="page">aplb</li>
+                <li class="breadcrumb-item"><a href='..\sourcefile\linalg_sparse_kernels.f90.html'>linalg_sparse_kernels.f90</a></li>
+                <li class="breadcrumb-item"><a href='..\module\linalg_sparse_kernels.html'>linalg_sparse_kernels</a></li>
+            <li class="breadcrumb-item active" aria-current="page">coo_to_csr_arrays</li>
           </ol>
         </nav>
       </div>
@@ -127,18 +127,21 @@
   
   
 
-    <em>None</em>
 
   </div>
 
     </div>
     
     <div class="col-md-9" id='text'>
-      <h2>interface <br>
-      public pure subroutine aplb(nrow, ncol, job, a, ja, ia, b, jb, ib, c, jc, ic, nzmax, iw, ierr)  
-</h2>    
-
+    <h2>public pure subroutine coo_to_csr_arrays(m, rows, cols, vals, cv, cc, ci)  
+</h2>
     
+
+    <p>Converts coordinate (triplet) storage to CSR storage using a counting
+pass. Repeated (row, column) pairs are kept as separate entries. Column
+indices are sorted within each row by insertion sort, which suits the
+short rows typical of finite element matrices.</p>
+
 
     <h3>Arguments</h3>
         <table class="table table-striped varlist">
@@ -153,7 +156,7 @@
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-nrow~2"></span>
+              <span class="anchor" id="variable-m~136"></span>
               integer,
             </td>
 <td>intent(in)</td>
@@ -161,14 +164,14 @@
               
             </td>
             <td>::</td>
-            <td><strong>nrow</strong></td>
+            <td><strong>m</strong></td>
             <td>
-                <p>Number of rows in the matrices.</p>
+                <p>Number of rows.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-ncol~2"></span>
+              <span class="anchor" id="variable-rows~2"></span>
               integer,
             </td>
 <td>intent(in)</td>
@@ -176,14 +179,14 @@
               
             </td>
             <td>::</td>
-            <td><strong>ncol</strong></td>
+            <td><strong>rows</strong>(:)</td>
             <td>
-                <p>Number of columns in the matrices.</p>
+                <p>Row index of each entry.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-job~2"></span>
+              <span class="anchor" id="variable-cols"></span>
               integer,
             </td>
 <td>intent(in)</td>
@@ -191,14 +194,14 @@
               
             </td>
             <td>::</td>
-            <td><strong>job</strong></td>
+            <td><strong>cols</strong>(:)</td>
             <td>
-                <p>Controls the sparse-matrix summation mode.</p>
+                <p>Column index of each entry.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-a~8"></span>
+              <span class="anchor" id="variable-vals~3"></span>
               real(kind=real64),
             </td>
 <td>intent(in)</td>
@@ -206,187 +209,74 @@
               
             </td>
             <td>::</td>
-            <td><strong>a</strong>(*)</td>
+            <td><strong>vals</strong>(:)</td>
             <td>
-                <p>Values of matrix A.</p>
+                <p>Value of each entry.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-ja~2"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ja</strong>(*)</td>
-            <td>
-                <p>Column indices of A.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ia~2"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ia</strong>(nrow+1)</td>
-            <td>
-                <p>Row pointers for A.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-b~2"></span>
+              <span class="anchor" id="variable-cv~3"></span>
               real(kind=real64),
             </td>
-<td>intent(in)</td>
+<td>intent(out),</td>
               <td></td>            <td>
-              
+              allocatable
             </td>
             <td>::</td>
-            <td><strong>b</strong>(*)</td>
+            <td><strong>cv</strong>(:)</td>
             <td>
-                <p>Values of matrix B.</p>
+                <p>CSR values.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-jb~2"></span>
+              <span class="anchor" id="variable-cc~3"></span>
               integer,
             </td>
-<td>intent(in)</td>
+<td>intent(out),</td>
               <td></td>            <td>
-              
+              allocatable
             </td>
             <td>::</td>
-            <td><strong>jb</strong>(*)</td>
+            <td><strong>cc</strong>(:)</td>
             <td>
-                <p>Column indices of B.</p>
+                <p>CSR column indices.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-ib~2"></span>
+              <span class="anchor" id="variable-ci~3"></span>
               integer,
             </td>
-<td>intent(in)</td>
+<td>intent(out),</td>
               <td></td>            <td>
-              
+              allocatable
             </td>
             <td>::</td>
-            <td><strong>ib</strong>(nrow+1)</td>
+            <td><strong>ci</strong>(:)</td>
             <td>
-                <p>Row pointers for B.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-c~6"></span>
-              real(kind=real64),
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>c</strong>(*)</td>
-            <td>
-                <p>Values of the matrix sum.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-jc~2"></span>
-              integer,
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>jc</strong>(*)</td>
-            <td>
-                <p>Column indices of the matrix sum.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ic~2"></span>
-              integer,
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ic</strong>(nrow+1)</td>
-            <td>
-                <p>Row pointers for the matrix sum.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-nzmax~2"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>nzmax</strong></td>
-            <td>
-                <p>Maximum number of entries in the output matrix.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-iw~2"></span>
-              integer,
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>iw</strong>(ncol)</td>
-            <td>
-                <p>Workspace array.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ierr~2"></span>
-              integer,
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ierr</strong></td>
-            <td>
-                <p>Error status indicator.</p>
+                <p>CSR row pointers (M+1 entries).</p>
             </td>
         </tr>
     </tbody>
   </table>
 
-    <h3>Description</h3>
-    <p>Computes the matrix sum C = A + B for sparse matrices stored in CSR format.
-The result is returned in a sparse matrix representation suitable for
-subsequent linear algebra operations.</p>
     <br>
 
- </div>
-</div>
+
+    
+    
+
+    
+    
+
+
+
+    
+    
+    </div>
+  </div>
 
       <hr>
     </div> <!-- /container -->
@@ -400,7 +290,7 @@ subsequent linear algebra operations.</p>
             <p class="text-end">
               Documentation generated by
               <a href="https://github.com/Fortran-FOSS-Programmers/ford">FORD</a>
- on 2026-11-05 06:48              </p>
+ on 2026-12-08 11:31              </p>
           </div>
         </div>
         <br>

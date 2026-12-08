@@ -10,7 +10,7 @@
     <meta name="author" content="Jason Christopherson" >
     <link rel="icon" href="../favicon.png">
 
-    <title>iludp &ndash; LINALG</title>
+    <title>msr_lu_solve_scheduled &ndash; LINALG</title>
 
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet"
           integrity="sha384-1BmE4kWBq78iYhFldvKuhfTAU6auU8tT94WrHftjDbrCEXSU1oBoqyl2QvZ6jIW3" crossorigin="anonymous">
@@ -62,8 +62,8 @@
 
     <div class="container">
   <div class="row">
-    <h1>iludp
-      <small>Interface</small>
+    <h1>msr_lu_solve_scheduled
+      <small>Subroutine</small>
       
     </h1>
       <div class="container p-2 mb-4 bg-light border rounded-3">
@@ -74,21 +74,21 @@
             <li class="list-inline-item" id="statements"><i class="fa fa-list-ol"></i>
               <a data-bs-toggle="tooltip"
                  data-bs-placement="bottom" data-html="true"
-                 title=" 0.3% of total for procedures.">99 statements</a>
+                 title=" 0.1% of total for procedures.">33 statements</a>
             </li>
 
             <li class="list-inline-item" id="source-file">
               <i class="fa fa-code"></i>
-              <a href="../src/sparskit.f90"> Source File</a>
+              <a href="../src/linalg_sparse_kernels.f90"> Source File</a>
             </li>
         </ul>
       </div>
       <div class="col">
         <nav aria-label="breadcrumb">
           <ol class="breadcrumb justify-content-end mb-0">
-                <li class="breadcrumb-item"><a href='..\sourcefile\sparskit.f90.html'>sparskit.f90</a></li>
-                <li class="breadcrumb-item"><a href='..\module\sparskit.html'>sparskit</a></li>
-            <li class="breadcrumb-item active" aria-current="page">iludp</li>
+                <li class="breadcrumb-item"><a href='..\sourcefile\linalg_sparse_kernels.f90.html'>linalg_sparse_kernels.f90</a></li>
+                <li class="breadcrumb-item"><a href='..\module\linalg_sparse_kernels.html'>linalg_sparse_kernels</a></li>
+            <li class="breadcrumb-item active" aria-current="page">msr_lu_solve_scheduled</li>
           </ol>
         </nav>
       </div>
@@ -127,18 +127,21 @@
   
   
 
-    <em>None</em>
 
   </div>
 
     </div>
     
     <div class="col-md-9" id='text'>
-      <h2>interface <br>
-      public pure subroutine iludp(n, a, ja, ia, alph, droptol, permtol, mbloc, alu, jlu, ju, iwk, w, jw, iperm, ierr)  
-</h2>    
-
+    <h2>public  subroutine msr_lu_solve_scheduled(n, rhs, sol, lu_val, lu_ind, ju, sched)  
+</h2>
     
+
+    <p>Solves (L<em>U)</em>X = RHS by sweeping the MSR factors, but processes each level
+of SCHED as a parallel loop. Levels with fewer than OMP_MIN_LEVEL_ROWS
+rows run serially. Results match the serial solve; only the order of
+independent rows changes. Without OpenMP the directives are comments.</p>
+
 
     <h3>Arguments</h3>
         <table class="table table-striped varlist">
@@ -153,7 +156,7 @@
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-n~14"></span>
+              <span class="anchor" id="variable-n~195"></span>
               integer,
             </td>
 <td>intent(in)</td>
@@ -163,57 +166,12 @@
             <td>::</td>
             <td><strong>n</strong></td>
             <td>
-                <p>Matrix order.</p>
+                <p>Order of the factors.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-a~22"></span>
-              real(kind=real64),
-            </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>a</strong>(*)</td>
-            <td>
-                <p>Matrix values updated during the pivoted factorization.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ja~15"></span>
-              integer,
-            </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ja</strong>(*)</td>
-            <td>
-                <p>Column indices of the matrix, potentially permuted in place.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ia~14"></span>
-              integer,
-            </td>
-<td>intent(inout)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ia</strong>(n+1)</td>
-            <td>
-                <p>Row pointers of the matrix, potentially permuted in place.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-alph~2"></span>
+              <span class="anchor" id="variable-rhs"></span>
               real(kind=real64),
             </td>
 <td>intent(in)</td>
@@ -221,59 +179,14 @@
               
             </td>
             <td>::</td>
-            <td><strong>alph</strong></td>
+            <td><strong>rhs</strong>(:)</td>
             <td>
-                <p>Fill parameter used by the dropping rule.</p>
+                <p>Right-hand side, N elements.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-droptol~3"></span>
-              real(kind=real64),
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>droptol</strong></td>
-            <td>
-                <p>Drop tolerance.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-permtol~2"></span>
-              real(kind=real64),
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>permtol</strong></td>
-            <td>
-                <p>Permutation threshold.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-mbloc~2"></span>
-              integer,
-            </td>
-<td>intent(in)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>mbloc</strong></td>
-            <td>
-                <p>Block size for pivoting and ordering.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-alu~4"></span>
+              <span class="anchor" id="variable-sol"></span>
               real(kind=real64),
             </td>
 <td>intent(out)</td>
@@ -281,44 +194,29 @@
               
             </td>
             <td>::</td>
-            <td><strong>alu</strong>(*)</td>
+            <td><strong>sol</strong>(:)</td>
             <td>
-                <p>Nonzero entries of the factors.</p>
+                <p>Solution, N elements. Must not alias RHS.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-jlu~4"></span>
-              integer,
+              <span class="anchor" id="variable-lu_val~3"></span>
+              real(kind=real64),
             </td>
-<td>intent(out)</td>
+<td>intent(in)</td>
               <td></td>            <td>
               
             </td>
             <td>::</td>
-            <td><strong>jlu</strong>(*)</td>
+            <td><strong>lu_val</strong>(:)</td>
             <td>
-                <p>Column indices of the incomplete LU factors.</p>
+                <p>Combined MSR values.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-ju~4"></span>
-              integer,
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ju</strong>(n)</td>
-            <td>
-                <p>Diagonal position array for the factors.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-iwk~7"></span>
+              <span class="anchor" id="variable-lu_ind~4"></span>
               integer,
             </td>
 <td>intent(in)</td>
@@ -326,80 +224,59 @@
               
             </td>
             <td>::</td>
-            <td><strong>iwk</strong></td>
+            <td><strong>lu_ind</strong>(:)</td>
             <td>
-                <p>Workspace size.</p>
+                <p>Combined MSR pointers and column indices.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-w~11"></span>
-              real(kind=real64),
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>w</strong>(2*n)</td>
-            <td>
-                <p>Workspace array.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-jw~4"></span>
+              <span class="anchor" id="variable-ju~7"></span>
               integer,
             </td>
-<td>intent(out)</td>
+<td>intent(in)</td>
               <td></td>            <td>
               
             </td>
             <td>::</td>
-            <td><strong>jw</strong>(2*n)</td>
+            <td><strong>ju</strong>(:)</td>
             <td>
-                <p>Working array for factorization bookkeeping.</p>
+                <p>Start of the strict upper part of each row.</p>
             </td>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-iperm~2"></span>
-              integer,
+              <span class="anchor" id="variable-sched~3"></span>
+              type(<a href='..\type\triangular_schedule.html'>triangular_schedule</a>),
             </td>
-<td>intent(out)</td>
+<td>intent(in)</td>
               <td></td>            <td>
               
             </td>
             <td>::</td>
-            <td><strong>iperm</strong>(2*n)</td>
+            <td><strong>sched</strong></td>
             <td>
-                <p>Row and column permutation indices.</p>
-            </td>
-        </tr>
-        <tr>
-            <td>
-              <span class="anchor" id="variable-ierr~8"></span>
-              integer,
-            </td>
-<td>intent(out)</td>
-              <td></td>            <td>
-              
-            </td>
-            <td>::</td>
-            <td><strong>ierr</strong></td>
-            <td>
-                <p>Error status indicator.</p>
+                <p>Level sets from MSR_SCHEDULE_ARRAYS for these factors.</p>
             </td>
         </tr>
     </tbody>
   </table>
 
-    <h3>Description</h3>
-    <p>Computes a pivoted incomplete LU factorization with standard dropping and tolerance controls.</p>
     <br>
 
- </div>
-</div>
+
+    
+    
+
+    
+    
+
+
+
+    
+    
+    </div>
+  </div>
 
       <hr>
     </div> <!-- /container -->
@@ -413,7 +290,7 @@
             <p class="text-end">
               Documentation generated by
               <a href="https://github.com/Fortran-FOSS-Programmers/ford">FORD</a>
- on 2026-11-05 06:48              </p>
+ on 2026-12-08 11:31              </p>
           </div>
         </div>
         <br>

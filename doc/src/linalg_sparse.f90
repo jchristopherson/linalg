@@ -3,12 +3,22 @@
 module linalg_sparse
     !! Provides sparse matrix types, conversions, arithmetic, and iterative or direct solvers.
     use iso_fortran_env, only : real64
-    use sparskit
     use blas
     use linalg_errors
+    use linalg_gmres, only : gmres_restarted
+    use linalg_linear_operators, only : linear_operator
+    use linalg_sparse_kernels, only : csr_product_arrays, csr_sum_arrays, &
+        csr_transpose_arrays, csr_diagonal_arrays, csr_to_msr_arrays, &
+        msr_to_csr_arrays, triangular_schedule, &
+        msr_schedule_arrays, msr_lu_solve_scheduled, &
+        csr_find_entry, coo_to_csr_arrays, band_to_csr_arrays, &
+        sparse_lu_factors, sparse_lu_factor, sparse_lu_solve
     use ieee_arithmetic, only : ieee_value, ieee_quiet_nan, ieee_is_finite
     implicit none
     private
+    integer, parameter :: omp_min_nnz = 10000
+        !! Matrices with fewer stored entries multiply serially, since a thread
+        !! team would cost more than the product itself.
     public :: csr_matrix
     public :: msr_matrix
     public :: size
@@ -122,6 +132,32 @@ interface sparse_direct_solve
     module procedure :: csr_solve_sparse_direct
 end interface
 
+! Private adapters that expose CSR and ILUT data to the native GMRES core.
+! Each stores its own copy of the data so the operator is fixed for a solve.
+type, extends(linear_operator) :: csr_gmres_operator
+    integer :: n = 0
+        !! Order of the square CSR matrix.
+    type(csr_matrix) :: matrix
+        !! Copy of the CSR matrix whose products are formed by APPLY.
+contains
+    procedure :: size => csr_gmres_size
+    procedure :: apply => csr_gmres_apply
+end type
+
+type, extends(linear_operator) :: msr_gmres_preconditioner
+    integer :: n = 0
+        !! Order of the ILUT factors.
+    type(msr_matrix) :: factors
+        !! Copy of the ILUT factors in MSR form.
+    integer, allocatable, dimension(:) :: upper_rows
+        !! Pointers to the starts of the upper-factor rows.
+    type(triangular_schedule) :: sched
+        !! Level sets for the triangular solves, built once per GMRES solve.
+contains
+    procedure :: size => msr_gmres_size
+    procedure :: apply => msr_gmres_apply
+end type
+
 interface pgmres_solver
     module procedure :: csr_pgmres_solver
 end interface
@@ -164,8 +200,12 @@ function csr_get_element(this, i, j) result(rst)
         rst = 0.0d0
         return
     end if
-    rst = getelm(i, j, this%values, this%column_indices, this%row_indices, &
-        iadd, sorted)
+    iadd = csr_find_entry(i, j, this%column_indices, this%row_indices, sorted)
+    if (iadd == 0) then
+        rst = 0.0d0
+    else
+        rst = this%values(iadd)
+    end if
 end function
 
 ! ------------------------------------------------------------------------------
@@ -303,15 +343,13 @@ pure function banded_to_csr(m, ml, mu, a) result(rst)
         !! The CSR matrix.
 
     ! Local Variables
-    integer :: n, nnz, lowd, lda, flag
+    integer :: n, lda
     integer, allocatable, dimension(:) :: ia, ja
     real(real64), allocatable, dimension(:) :: v
     
     ! Initialization
     lda = size(a, 1)
     n = size(a, 2)
-    nnz = lda * n
-    lowd = ml + mu + 1
 
     ! Input Checking
     if (ml < 0 .or. mu < 0) then
@@ -321,17 +359,13 @@ pure function banded_to_csr(m, ml, mu, a) result(rst)
         error stop 3
     end if
 
-    ! Allocation
-    allocate(ia(m + 1), ja(nnz), v(nnz))
-
     ! Process
-    call bndcsr(m, a, lda, lowd, ml, mu, v, ja, ia, nnz, flag)
-    nnz = ia(m + 1) - 1
+    call band_to_csr_arrays(m, n, ml, mu, a, v, ja, ia)
 
     ! Put into the sparse matrix structure
     allocate(rst%row_indices(m + 1), source = ia)
-    allocate(rst%column_indices(nnz), source = ja(:nnz))
-    allocate(rst%values(nnz), source = v(:nnz))
+    allocate(rst%column_indices(size(ja)), source = ja)
+    allocate(rst%values(size(v)), source = v)
     rst%n = n
 end function
 
@@ -424,54 +458,21 @@ pure function csr_mtx_mtx_mult(a, b) result(rst)
         !! The resulting CSR matrix.
 
     ! Local Variables
-    integer, parameter :: sym_mult = 0
-    integer, parameter :: full_mult = 1
-    integer :: m, n, k, nnza, nnzb, nnzc, ierr
-    integer, allocatable, dimension(:) :: ic, jc, iw
-    real(real64) :: dummy(1)
-    
-    ! Initialization
-    m = size(a, 1)
-    n = size(b, 2)
-    k = size(a, 2)
-    nnza = nonzero_count(a)
-    nnzb = nonzero_count(b)
-    nnzc = nnza + nnzb
+    integer :: m, n, k
 
     ! Input Check
+    m = size(a, 1)
+    k = size(a, 2)
+    n = size(b, 2)
     if (size(b, 1) /= k) then
         error stop 2
     end if
 
-    ! Local Memory Allocations
-    allocate(ic(m + 1), jc(nnzc), iw(n))
-
-    ! Determine the structure of C
-    call amub(m, n, sym_mult, a%values, a%column_indices, a%row_indices, &
-        b%values, b%column_indices, b%row_indices, dummy, jc, ic, &
-        nnzc, iw, ierr)
-    if (ierr /= 0) then
-        ! NNZC was too small - try increasing it
-        do while (ierr /= 0)
-            deallocate(jc)
-            nnzc = nnzc + nnza + nnzb
-            allocate(jc(nnzc))
-            call amub(m, n, sym_mult, a%values, a%column_indices, &
-                a%row_indices, b%values, b%column_indices, b%row_indices, &
-                dummy, jc, ic, nnzc, iw, ierr)
-        end do
-    end if
-
-    ! Determine the actual NNZ for C & allocate space for the output
-    nnzc = ic(m + 1) - 1
-    deallocate(ic)
-    deallocate(jc)
-    rst = create_empty_csr_matrix(m, n, nnzc)
-
-    ! Compute the actual product
-    call amub(m, n, full_mult, a%values, a%column_indices, a%row_indices, &
-        b%values, b%column_indices, b%row_indices, rst%values, &
-        rst%column_indices, rst%row_indices, nnzc, iw, ierr)
+    ! Two-pass symbolic/numeric product performed by the native kernel
+    call csr_product_arrays(m, k, n, a%values, a%column_indices, &
+        a%row_indices, b%values, b%column_indices, b%row_indices, &
+        rst%values, rst%column_indices, rst%row_indices)
+    rst%n = n
 end function
 
 ! ------------------------------------------------------------------------------
@@ -523,53 +524,20 @@ pure function csr_mtx_add(a, b) result(rst)
         !! The resulting CSR matrix.
 
     ! Local Variables
-    integer, parameter :: sym_add = 0
-    integer, parameter :: full_add = 1
-    integer :: m, n, nnza, nnzb, nnzc, ierr
-    integer, allocatable, dimension(:) :: ic, jc, iw
-    real(real64) :: dummy(1)
-    
-    ! Initialization
-    m = size(a, 1)
-    n = size(a, 2)
-    nnza = nonzero_count(a)
-    nnzb = nonzero_count(b)
-    nnzc = nnza + nnzb
+    integer :: m, n
 
     ! Input Checking
+    m = size(a, 1)
+    n = size(a, 2)
     if (size(b, 1) /= m .or. size(b, 2) /= n) then
         error stop 2
     end if
 
-    ! Local Memory Allocations
-    allocate(ic(m + 1), jc(nnzc), iw(n))
-
-    ! Determine the structure of C
-    call aplb(m, n, sym_add, a%values, a%column_indices, a%row_indices, &
-        b%values, b%column_indices, b%row_indices, dummy, jc, ic, &
-        nnzc, iw, ierr)
-    if (ierr /= 0) then
-        ! NNZC was too small - try increasing it
-        do while (ierr /= 0)
-            deallocate(jc)
-            nnzc = nnzc + nnza + nnzb
-            allocate(jc(nnzc))
-            call aplb(m, n, sym_add, a%values, a%column_indices, &
-                a%row_indices, b%values, b%column_indices, b%row_indices, &
-                dummy, jc, ic, nnzc, iw, ierr)
-        end do
-    end if
-
-    ! Determine the actuall NNZ for C & allocate space for the output
-    nnzc = ic(m + 1) - 1
-    deallocate(ic)
-    deallocate(jc)
-    rst = create_empty_csr_matrix(m, n, nnzc)
-
-    ! Compute the actual sum
-    call aplb(m, n, full_add, a%values, a%column_indices, a%row_indices, &
-        b%values, b%column_indices, b%row_indices, rst%values, &
-        rst%column_indices, rst%row_indices, nnzc, iw, ierr)
+    ! Pattern union and summation performed by the native kernel
+    call csr_sum_arrays(m, n, a%values, a%column_indices, a%row_indices, &
+        b%values, b%column_indices, b%row_indices, 1.0d0, rst%values, &
+        rst%column_indices, rst%row_indices)
+    rst%n = n
 end function
 
 ! ------------------------------------------------------------------------------
@@ -583,52 +551,22 @@ pure function csr_mtx_sub(a, b) result(rst)
         !! The resulting CSR matrix.
 
     ! Local Variables
-    integer, parameter :: sym_add = 0
-    integer :: m, n, nnza, nnzb, nnzc, ierr
-    integer, allocatable, dimension(:) :: ic, jc, iw
-    real(real64) :: dummy(1)
-    
+    integer :: m, n
+
     ! Initialization
     m = size(a, 1)
     n = size(a, 2)
-    nnza = nonzero_count(a)
-    nnzb = nonzero_count(b)
-    nnzc = nnza + nnzb
 
     ! Input Checking
     if (size(b, 1) /= m .or. size(b, 2) /= n) then
         error stop 2
     end if
 
-    ! Local Memory Allocations
-    allocate(ic(m + 1), jc(nnzc), iw(n))
-
-    ! Determine the structure of C
-    call aplb(m, n, sym_add, a%values, a%column_indices, a%row_indices, &
-        b%values, b%column_indices, b%row_indices, dummy, jc, ic, &
-        nnzc, iw, ierr)
-    if (ierr /= 0) then
-        ! NNZC was too small - try increasing it
-        do while (ierr /= 0)
-            deallocate(jc)
-            nnzc = nnzc + nnza + nnzb
-            allocate(jc(nnzc))
-            call aplb(m, n, sym_add, a%values, a%column_indices, &
-                a%row_indices, b%values, b%column_indices, b%row_indices, &
-                dummy, jc, ic, nnzc, iw, ierr)
-        end do
-    end if
-
-    ! Determine the actuall NNZ for C & allocate space for the output
-    nnzc = ic(m + 1) - 1
-    deallocate(ic)
-    deallocate(jc)
-    rst = create_empty_csr_matrix(m, n, nnzc)
-
-    ! Compute the actual sum
-    call aplsb(m, n, a%values, a%column_indices, a%row_indices, -1.0d0, &
-        b%values, b%column_indices, b%row_indices, rst%values, &
-        rst%column_indices, rst%row_indices, nnzc, iw, ierr)
+    ! Pattern union and subtraction performed by the native kernel
+    call csr_sum_arrays(m, n, a%values, a%column_indices, a%row_indices, &
+        b%values, b%column_indices, b%row_indices, -1.0d0, rst%values, &
+        rst%column_indices, rst%row_indices)
+    rst%n = n
 end function
 
 ! ------------------------------------------------------------------------------
@@ -729,8 +667,8 @@ pure function csr_transpose(a) result(rst)
     rst = create_empty_csr_matrix(n, m, nnz)
 
     ! Process
-    call csrcsc2(m, n, 1, 1, a%values, a%column_indices, a%row_indices, &
-        rst%values, rst%column_indices, rst%row_indices)
+    call csr_transpose_arrays(m, n, a%values, a%column_indices, &
+        a%row_indices, rst%values, rst%column_indices, rst%row_indices)
 end function
 
 ! ------------------------------------------------------------------------------
@@ -742,18 +680,17 @@ pure function csr_extract_diagonal(a) result(diag)
         !! The diagonal values.
 
     ! Local Variables
-    integer :: m, n, mn, len
-    integer, allocatable, dimension(:) :: idiag
-    
+    integer :: m, n, mn
+
     ! Initialization
     m = size(a, 1)
     n = size(a, 2)
     mn = min(m, n)
-    allocate(diag(mn), idiag(mn))
+    allocate(diag(mn))
 
     ! Process
-    call getdia(m, n, 0, a%values, a%column_indices, a%row_indices, len, &
-        diag, idiag, 0)
+    call csr_diagonal_arrays(m, n, a%values, a%column_indices, &
+        a%row_indices, diag)
 end function
 
 ! ------------------------------------------------------------------------------
@@ -797,7 +734,7 @@ pure function validate_csr_storage(a) result(flag)
 end function
 
 pure function validate_msr_lu(lu, ju) result(flag)
-    !! Validates the combined MSR triangular factors consumed by LUSOL.
+    !! Validates the combined MSR triangular factors used by the LU solve.
     !! The diagonal contains inverse U pivots, not the original U diagonal.
     !! The unused value at N+1 and unused trailing capacity are not inspected.
     class(msr_matrix), intent(in) :: lu
@@ -846,44 +783,43 @@ pure function validate_msr_lu(lu, ju) result(flag)
     flag = LA_NO_ERROR
 end function
 
-pure function csr_solve_sparse_direct(a, b, droptol) result(x)
-    !! Legacy convenience entry point for solving the original CSR system.
-    !! ILUT builds a preconditioner and GMRES refines the full-system solution;
-    !! despite the historical name, this is not a pivoted sparse direct solver.
-    !! Detected ILUT breakdown yields NaNs; nonconvergence uses ERROR STOP.
+function csr_solve_sparse_direct(a, b, droptol) result(x)
+    !! Solves the CSR system with a native sparse LU factorization using
+    !! threshold partial pivoting, followed by one step of iterative
+    !! refinement on the residual. The refinement step reduces the error
+    !! left by pivot growth and by poorly scaled rows and columns.
+    !! Singular matrices yield NaNs; invalid input uses ERROR STOP.
     class(csr_matrix), intent(in) :: a
         !! Nonempty N-by-N real coefficient matrix in valid CSR format.
     real(real64), intent(in), dimension(:) :: b
         !! N-element right-hand side, not modified.
     real(real64), intent(in), optional :: droptol
-        !! Finite nonnegative ILUT drop threshold; default SQRT(EPSILON).
-        !! Controls the preconditioner, not final accuracy. GMRES uses its
-        !! default relative residual tolerance SQRT(EPSILON), restart length
-        !! MIN(N,50), and iteration budget 100. Use PGMRES_SOLVE for controls.
+        !! Pivot threshold in (0,1]; default 1, which is full partial
+        !! pivoting. The diagonal is kept as pivot when its magnitude is at
+        !! least this fraction of the largest candidate in its column, which
+        !! trades a little stability for less fill. The name is retained for
+        !! compatibility with existing callers.
     real(real64), allocatable, dimension(:) :: x
-        !! N-element solution of A * X = B to the GMRES residual tolerance.
-        !! Inputs are preserved; an explicitly detected breakdown yields NaNs.
+        !! N-element solution of A * X = B. Inputs are preserved; a singular
+        !! matrix yields NaNs.
 
     ! Local Variables
-    integer :: i, m, n, nnz, lfil, iwk, ierr
-    integer, allocatable, dimension(:) :: jlu, ju, jw
-    real(real64), allocatable, dimension(:) :: alu, w
-    real(real64) :: dt, nan
-    type(msr_matrix) :: factors
-    
+    integer :: i, p, n, flag, ierr
+    real(real64) :: tol, s
+    real(real64), allocatable, dimension(:) :: r, dx
+    type(sparse_lu_factors) :: factors
+
     ! Initialization
     if (present(droptol)) then
-        dt = droptol
+        tol = droptol
     else
-        dt = sqrt(epsilon(dt))
+        tol = 1.0d0
     end if
-    m = size(a, 1)
-    n = size(a, 2)
-    nnz = nonzero_count(a)
+    n = size(a, 1)
     allocate(x(n))
 
     ! Input Checking
-    if (m /= n) then
+    if (n /= size(a, 2)) then
         error stop 1
     end if
     if (size(b) /= n) then
@@ -891,72 +827,30 @@ pure function csr_solve_sparse_direct(a, b, droptol) result(x)
     end if
     ierr = validate_csr_storage(a)
     if (ierr /= LA_NO_ERROR) error stop ierr
-    if (.not.ieee_is_finite(dt)) error stop LA_INVALID_INPUT_ERROR
-    if (dt < 0.0d0 .or. .not.all(ieee_is_finite(b))) &
+    if (.not.ieee_is_finite(tol) .or. tol <= 0.0d0 .or. tol > 1.0d0) &
         error stop LA_INVALID_INPUT_ERROR
+    if (.not.all(ieee_is_finite(b))) error stop LA_INVALID_INPUT_ERROR
+
+    ! Factorization. A zero pivot means the matrix is singular.
+    call sparse_lu_factor(n, a%values, a%column_indices, a%row_indices, tol, &
+        factors, flag)
+    if (flag /= 0) then
+        x = ieee_value(0.0d0, ieee_quiet_nan)
+        return
+    end if
+
+    ! Solve, then refine once: x = x + A^{-1} (b - A x)
+    call sparse_lu_solve(factors, b, x)
+    allocate(r(n), dx(n))
     do i = 1, n
-        if (all(a%values(a%row_indices(i):a%row_indices(i+1)-1) == 0.0d0)) then
-            nan = ieee_value(0.0d0, ieee_quiet_nan)
-            x = nan
-            return
-        end if
+        s = b(i)
+        do p = a%row_indices(i), a%row_indices(i+1) - 1
+            s = s - a%values(p) * x(a%column_indices(p))
+        end do
+        r(i) = s
     end do
-
-    ! Parameter Determination
-    lfil = 1
-    do i = 1, m
-        lfil = max(lfil, a%row_indices(i+1) - a%row_indices(i))
-    end do
-    iwk = max(n + 1, lfil * m + 1, nnz)
-
-    ! Local Memory Allocation
-    allocate(alu(iwk), w(n+1), jlu(iwk), ju(n), jw(2 * n))
-
-    ! Factorization
-    do
-        ! Factor the matrix
-        call ilut(n, a%values, a%column_indices, a%row_indices, lfil, dt, &
-            alu, jlu, ju, iwk, w, jw, ierr)
-
-        ! Check the error flag
-        if (ierr == 0) then
-            ! Success
-            exit
-        else if (ierr > 0) then
-            ! WARNING: Singular matrix - a zero pivot was found at step IERR
-            nan = ieee_value(nan, ieee_quiet_nan)
-            x = nan
-            return
-        else if (ierr == -1) then
-            ! The input matrix is not formatted correctly
-            error stop LA_MATRIX_FORMAT_ERROR
-        else if (ierr == -2 .or. ierr == -3) then
-            ! ALU and JLU are too small - try something larger
-            iwk = iwk + max(m + n, iwk / 2)
-            deallocate(alu)
-            deallocate(jlu)
-            allocate(alu(iwk), jlu(iwk))
-        else if (ierr == -4) then
-            ! Illegal value for LFIL - reset and try again
-            lfil = n
-        else if (ierr == -5) then
-            ! Zero row encountered
-            x = ieee_value(0.0d0, ieee_quiet_nan)
-            return
-        else
-            ! We should never get here, but just in case
-            error stop LA_INVALID_OPERATION_ERROR
-        end if
-    end do
-
-    ! Incomplete factors precondition, rather than replace, the original system.
-    factors%m = n
-    factors%n = n
-    factors%nnz = jlu(n+1) - 1
-    factors%values = alu(:factors%nnz)
-    factors%indices = jlu(:factors%nnz)
-    factors%values(n+1) = 0.0d0
-    x = csr_pgmres_solver(a, factors, ju, b)
+    call sparse_lu_solve(factors, r, dx)
+    x = x + dx
 end function
 
 ! ******************************************************************************
@@ -1043,23 +937,18 @@ pure function csr_to_msr(a) result(rst)
 
     ! Local Variables
     integer :: m, n, nnz
-    integer, allocatable, dimension(:) :: iwork, jc, ic
-    real(real64), allocatable, dimension(:) :: work, ac
     
     ! Initialization
     m = size(a, 1)
     n = size(a, 2)
     nnz = nonzero_count(a)
 
-    ! Memory Allocation
-    rst = create_empty_msr_matrix(m, n, nnz)
-    allocate(work(m), iwork(m + 1))
-    allocate(ac(nnz), source = a%values)
-    allocate(jc(nnz), source = a%column_indices)
-    allocate(ic(m+1), source = a%row_indices)
-
-    ! Perform the conversion
-    call csrmsr(m, ac, jc, ic, rst%values, rst%indices, work, iwork)
+    ! Perform the conversion; the kernel sizes the MSR storage exactly
+    call csr_to_msr_arrays(m, n, a%values, a%column_indices, &
+        a%row_indices, rst%values, rst%indices)
+    rst%m = m
+    rst%n = n
+    rst%nnz = nnz
 end function
 
 ! ------------------------------------------------------------------------------
@@ -1071,22 +960,16 @@ pure function msr_to_csr(a) result(rst)
         !! The CSR matrix.
 
     ! Local Variables
-    integer :: m, n, nnz, flag
-    integer, allocatable, dimension(:) :: iwork
-    real(real64), allocatable, dimension(:) :: work
+    integer :: m, n
     
     ! Initialization
     m = size(a, 1)
     n = size(a, 2)
-    nnz = nonzero_count(a)
 
-    ! Memory Allocation
-    rst = create_empty_csr_matrix(m, n, nnz)
-    allocate(work(m), iwork(m+1))
-
-    ! Process
-    call msrcsr(m, a%values, a%indices, rst%values, rst%column_indices, &
-        rst%row_indices, work, iwork)
+    ! Process: the kernel drops structurally zero diagonal entries
+    call msr_to_csr_arrays(m, n, a%values, a%indices, rst%values, &
+        rst%column_indices, rst%row_indices)
+    rst%n = n
 end function
 
 ! ------------------------------------------------------------------------------
@@ -1194,7 +1077,6 @@ pure function create_csr_matrix(m, n, rows, cols, vals) result(rst)
 
     ! Local Variables
     integer :: i, nnz
-    integer, allocatable, dimension(:) :: ir
     
     ! Initialization
     nnz = size(rows)
@@ -1217,15 +1099,11 @@ pure function create_csr_matrix(m, n, rows, cols, vals) result(rst)
             error stop 4
         end if
     end do
-    allocate(ir(nnz), source = rows)
 
-    ! Create an empty matrix
-    rst = create_empty_csr_matrix(m, n, nnz)
-
-    ! Populate the empty matrix
-    call coocsr(m, nnz, vals, ir, cols, rst%values, rst%column_indices, &
-        rst%row_indices)
-    call csort(m, rst%values, rst%column_indices, rst%row_indices, .true.)
+    ! Convert the triplets to CSR storage and record the column count
+    call coo_to_csr_arrays(m, rows, cols, vals, rst%values, &
+        rst%column_indices, rst%row_indices)
+    rst%n = n
 end function
 
 ! ******************************************************************************
@@ -1233,8 +1111,71 @@ end function
 ! ------------------------------------------------------------------------------
 ! Additional References:
 ! - https://www.diva-portal.org/smash/get/diva2:360739/FULLTEXT01.pdf
-pure function csr_pgmres_solver(a, lu, ju, b, im, tol, maxits, iout) result(x)
-    !! Function form of [[pgmres_solve]], retaining the existing pure API.
+pure function csr_gmres_size(this, dim) result(rst)
+    !! Returns the order of the square CSR operator.
+    class(csr_gmres_operator), intent(in) :: this
+        !! The operator adapter.
+    integer, intent(in) :: dim
+        !! Dimension query; the operator is square, so either value is N.
+    integer :: rst
+        !! The order of the operator.
+    rst = this%n
+end function
+
+! ------------------------------------------------------------------------------
+subroutine csr_gmres_apply(this, x, y)
+    !! Computes Y = A*X from the stored CSR arrays by row-wise accumulation.
+    class(csr_gmres_operator), intent(in) :: this
+        !! The operator adapter.
+    real(real64), intent(in), dimension(:) :: x
+        !! The N-element input vector.
+    real(real64), intent(out), dimension(:) :: y
+        !! The N-element product.
+    integer :: i, p
+    integer :: nnz
+
+    nnz = this%matrix%row_indices(this%n+1) - 1
+    ! Rows are independent, so each thread owns a disjoint set of Y entries
+    !$omp parallel do default(shared) private(i, p) schedule(static) &
+    !$omp if(nnz >= omp_min_nnz)
+    do i = 1, this%n
+        y(i) = 0.0d0
+        do p = this%matrix%row_indices(i), this%matrix%row_indices(i+1) - 1
+            y(i) = y(i) + this%matrix%values(p) * &
+                x(this%matrix%column_indices(p))
+        end do
+    end do
+    !$omp end parallel do
+end subroutine
+
+! ------------------------------------------------------------------------------
+pure function msr_gmres_size(this, dim) result(rst)
+    !! Returns the order of the square ILUT preconditioner.
+    class(msr_gmres_preconditioner), intent(in) :: this
+        !! The preconditioner adapter.
+    integer, intent(in) :: dim
+        !! Dimension query; the preconditioner is square, so either value is N.
+    integer :: rst
+        !! The order of the preconditioner.
+    rst = this%n
+end function
+
+! ------------------------------------------------------------------------------
+subroutine msr_gmres_apply(this, x, y)
+    !! Applies the fixed ILUT approximate inverse by triangular solves.
+    class(msr_gmres_preconditioner), intent(in) :: this
+        !! The preconditioner adapter.
+    real(real64), intent(in), dimension(:) :: x
+        !! The N-element residual-like input.
+    real(real64), intent(out), dimension(:) :: y
+        !! The N-element approximate-inverse result.
+    call msr_lu_solve_scheduled(this%n, x, y, this%factors%values, &
+        this%factors%indices, this%upper_rows, this%sched)
+end subroutine
+
+! ------------------------------------------------------------------------------
+function csr_pgmres_solver(a, lu, ju, b, im, tol, maxits, iout) result(x)
+    !! Function form of [[pgmres_solve]], retaining the existing API.
     !! Invalid inputs and failure of the true-residual test use ERROR STOP.
     class(csr_matrix), intent(in) :: a
         !! Nonempty N-by-N coefficient matrix in valid CSR format.
@@ -1259,7 +1200,7 @@ pure function csr_pgmres_solver(a, lu, ju, b, im, tol, maxits, iout) result(x)
     call csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout)
 end function
 
-pure subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
+subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     !! Solves A * X = B using right-preconditioned restarted GMRES, starting
     !! from zero. The incomplete factors are only a preconditioner; convergence
     !! is checked using the true residual of the original CSR system.
@@ -1272,14 +1213,13 @@ pure subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     real(real64), intent(in), dimension(:) :: b
         !! N-element right-hand side, not modified. A zero vector yields zero.
     integer, intent(in), optional :: im
-        !! Restart length in [1, MIN(N, 50)]; default MIN(N, 50). The upper
-        !! bound is imposed by the bundled SPARSKIT implementation.
+        !! Restart length in [1, MIN(N, 50)]; default MIN(N, 50). The limit is
+        !! kept for API compatibility with earlier releases.
     integer, intent(in), optional :: maxits
-        !! Positive iteration budget, default 100. SPARSKIT checks this budget
-        !! at restart boundaries and may exceed it by up to IM-1 iterations.
+        !! Positive budget for operator products, default 100. The budget is
+        !! checked by the native GMRES core at restart boundaries.
     integer, intent(in), optional :: iout
-        !! Fortran output unit for iteration information. Nonpositive values
-        !! suppress output; default zero.
+        !! Accepted for API compatibility; the native solver prints nothing.
     real(real64), intent(in), optional :: tol
         !! Finite relative residual tolerance, at least machine epsilon;
         !! default SQRT(EPSILON). Success requires NORM2(B-A*X) <= TOL*NORM2(B).
@@ -1298,10 +1238,11 @@ pure subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
         !! unchanged; this does not assert reentrancy of external routines.
 
     ! Local Variables
-    integer :: n, ierr, io, mit, krylov
+    integer :: n, ierr, mit, krylov, matvecs, pre_applies, backend, gstatus
     real(real64) :: eps
     real(real64), allocatable, dimension(:) :: bc
-    real(real64), allocatable, dimension(:,:) :: vv
+    type(csr_gmres_operator) :: amat
+    type(msr_gmres_preconditioner) :: pre
     
     ! Initialization
     if (present(flag)) flag = LA_NO_ERROR
@@ -1320,11 +1261,6 @@ pure subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
         mit = maxits
     else
         mit = 100
-    end if
-    if (present(iout)) then
-        io = iout
-    else
-        io = 0
     end if
 
     ! Input Checking
@@ -1355,14 +1291,21 @@ pure subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     ! Memory Allocation
     allocate(x(n), source = 0.0d0)
     if (all(b == 0.0d0)) return
-    allocate(vv(n,krylov+1))
 
-    ! Process
-    allocate(bc(n), source = b)
-    call pgmres(n, krylov, bc, x, vv, eps, mit, io, a%values, a%column_indices, &
-        a%row_indices, lu%values, lu%indices, ju, ierr)
+    ! Process: the native GMRES core applies the operator and ILUT through
+    ! the private adapters, which hold copies of the fixed data.
+    amat%n = n
+    amat%matrix = a
+    pre%n = n
+    pre%factors = lu
+    pre%upper_rows = ju
+    call msr_schedule_arrays(n, lu%indices, ju, pre%sched)
+    matvecs = 0
+    pre_applies = 0
+    call gmres_restarted(amat, b, x, eps * norm2(b), krylov, mit, .false., &
+        pre, matvecs, pre_applies, backend, gstatus)
     bc = b - matmul(a, x)
-    if ((ierr /= 0 .and. ierr /= -1) .or. &
+    if (gstatus /= LA_NO_ERROR .or. &
         .not.all(ieee_is_finite(x)) .or. .not.all(ieee_is_finite(bc)) .or. &
         norm2(bc) > eps * norm2(b)) then
         if (present(flag)) then

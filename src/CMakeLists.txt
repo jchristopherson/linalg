@@ -79,17 +79,6 @@ set(QRUPDATE_SOURCES
     ${dir}/qrupdate/zqrtv1.f
 )
 
-# Define the SPARSKIT source files
-set(SPARSEKIT_SOURCES
-    ${dir}/sparskit2/blassm.f
-    ${dir}/sparskit2/matvec.f
-    ${dir}/sparskit2/formats.f
-    ${dir}/sparskit2/unary.f
-    ${dir}/sparskit2/iters.f
-    ${dir}/sparskit2/distdot.f
-    ${dir}/sparskit2/ilut.f
-)
-
 # Define the LINALG source files
 set(LINALG_SOURCES
     ${dir}/linalg.f90
@@ -99,7 +88,6 @@ set(LINALG_SOURCES
     ${dir}/blas.f90
     ${dir}/lapack.f90
     ${dir}/qrupdate.f90
-    ${dir}/sparskit.f90
     ${dir}/arpack.f90
     ${dir}/linalg_sparse.f90
     ${dir}/linalg_errors.f90
@@ -115,9 +103,10 @@ set(LINALG_SOURCES
     ${dir}/linalg_types.f90
     ${dir}/linalg_linear_operators.f90
     ${dir}/linalg_iterative_solvers.f90
+    ${dir}/kernels/linalg_sparse_kernels.f90
+    ${dir}/krylov/linalg_gmres.f90
 )
 list(APPEND LINALG_SOURCES ${QRUPDATE_SOURCES})
-list(APPEND LINALG_SOURCES ${SPARSEKIT_SOURCES})
 set(LINALG_SOURCES ${LINALG_SOURCES} PARENT_SCOPE)
 
 add_library(${PROJECT_NAME} ${LINALG_SOURCES})
@@ -128,6 +117,11 @@ target_link_libraries(
     ${LAPACK_LIBRARIES}
     ${ARPACK_LIBRARIES}
 )
+
+# OpenMP is required: the sparse matvec, level-scheduled triangular solves,
+# and GMRES reductions are parallelized with !$omp directives.
+find_package(OpenMP REQUIRED COMPONENTS Fortran)
+target_link_libraries(${PROJECT_NAME} PUBLIC OpenMP::OpenMP_Fortran)
 
 set_target_properties(
     ${PROJECT_NAME}

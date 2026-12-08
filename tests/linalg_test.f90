@@ -482,6 +482,9 @@ program main
     rst = test_gmres_sparse_adapters()
     if (.not.rst) flag = 133
 
+    rst = test_gmres_large_system()
+    if (.not.rst) flag = 147
+
     rst = test_svd_factorization_type()
     if (.not.rst) flag = 134
 

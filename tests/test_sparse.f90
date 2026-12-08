@@ -62,7 +62,7 @@ subroutine stencil_test_apply(this, x, y)
 end subroutine
 
 function test_operator_gmres() result(rst)
-    !! Tests matrix-free SPARSKIT communication, fixed right preconditioning,
+    !! Tests matrix-free operator applications, fixed right preconditioning,
     !! restarts, guesses, true residuals, input guards, breakdown, and budgets.
     use linalg_errors
     use ieee_arithmetic, only : ieee_value, ieee_quiet_nan
@@ -140,8 +140,10 @@ function test_operator_gmres() result(rst)
     rst = flag == LA_MATRIX_DIMENSION_ERROR .and. .not.allocated(solution) .and. rst
     call gmres_solve(op, rhs, solution, x0 = expected(:order-1), flag = flag)
     rst = flag == LA_MATRIX_DIMENSION_ERROR .and. .not.allocated(solution) .and. rst
-    call gmres_solve(op, rhs, solution, im = 1, flag = flag)
+    call gmres_solve(op, rhs, solution, im = 0, flag = flag)
     rst = flag == LA_INVALID_INPUT_ERROR .and. .not.allocated(solution) .and. rst
+    call gmres_solve(scalar, [6.0d0], solution, im = 1, flag = flag)
+    rst = flag == LA_NO_ERROR .and. assert(solution, [3.0d0], tol = 1.0d-12) .and. rst
     call gmres_solve(op, rhs, solution, maxits = 0, flag = flag)
     rst = flag == LA_INVALID_INPUT_ERROR .and. .not.allocated(solution) .and. rst
     call gmres_solve(op, rhs, solution, tol = -1.0d0, flag = flag)
@@ -240,6 +242,53 @@ function test_gmres_sparse_adapters() result(rst)
     rst = flag == LA_NO_ERROR .and. details%converged .and. rst
     rst = assert(solution, expected, tol = 1.0d-8) .and. rst
     if (.not.rst) print '(A)', 'Test Failed: GMRES Sparse Operator Adapters'
+end function
+
+! ------------------------------------------------------------------------------
+function test_gmres_large_system() result(rst)
+    !! Solves a large, well-conditioned tridiagonal CSR system through the
+    !! matrix-free operator. The size is chosen to exceed the OpenMP thresholds
+    !! so the threaded matvec and reduction paths are exercised when enabled.
+    use linalg_errors, only : LA_NO_ERROR
+    logical :: rst
+        !! True when GMRES converges to the known solution.
+    integer, parameter :: n = 5000
+    integer :: i, k, flag
+    integer, allocatable :: rows(:), cols(:)
+    real(real64), allocatable :: vals(:), expected(:), rhs(:), solution(:)
+    type(csr_matrix) :: csr
+    type(csr_operator) :: op
+    type(iterative_solver_info) :: details
+
+    allocate(rows(3*n-2), cols(3*n-2), vals(3*n-2))
+    k = 0
+    do i = 1, n
+        k = k + 1
+        rows(k) = i
+        cols(k) = i
+        vals(k) = 4.0d0
+        if (i > 1) then
+            k = k + 1
+            rows(k) = i
+            cols(k) = i - 1
+            vals(k) = -1.0d0
+        end if
+        if (i < n) then
+            k = k + 1
+            rows(k) = i
+            cols(k) = i + 1
+            vals(k) = -1.0d0
+        end if
+    end do
+    csr = create_csr_matrix(n, n, rows, cols, vals)
+    expected = [(sin(real(i, real64) / 100.0d0), i = 1, n)]
+    rhs = matmul(csr, expected)
+
+    op = csr_operator(csr)
+    call gmres_solve(op, rhs, solution, im = 30, tol = 1.0d-10, &
+        flag = flag, info = details)
+    rst = flag == LA_NO_ERROR .and. details%converged
+    rst = assert(solution, expected, tol = 1.0d-7) .and. rst
 end function
 
 ! ------------------------------------------------------------------------------
@@ -935,7 +984,7 @@ subroutine run_csr_solver_error_case(case_name)
         solution = pgmres_solver(csr, factors, upper_rows, rhs)
     case ('operator_gmres_bad_restart')
         op = csr_operator(csr)
-        call gmres_solve(op, rhs, solution, im = 1)
+        call gmres_solve(op, rhs, solution, im = 0)
     case ('csr_operator_bad_storage')
         csr%row_indices(1) = 0
         op = csr_operator(csr)

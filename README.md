@@ -141,7 +141,7 @@ call sparse_solver%factor()
 x = sparse_solver%solve(b)
 ```
 ## Matrix-Free Iterative Solves
-`gmres_solve` wraps SPARSKIT's reverse-communication restarted GMRES. It accepts
+`gmres_solve` runs a native restarted GMRES with right preconditioning. It accepts
 any real `linear_operator` implementing read-only `size(this, dim)` and
 `apply(this, x, y)` bindings; it does not require assembled matrix entries or
 a transpose.
@@ -189,14 +189,14 @@ come from a separately assembled approximation to the original operator.
 | `preconditioner` | Optional fixed N-by-N `linear_operator` applying the right approximate inverse: `z = M**(-1)*r`, not `M*r`. Omit for no preconditioning. Adaptive/variable preconditioning requires a flexible method, not this driver. |
 | `tol` | Optional finite relative residual tolerance in `[0,1)`, default `sqrt(epsilon(0.0d0))`. |
 | `atol` | Optional finite nonnegative absolute residual tolerance, default zero. `tol` and `atol` cannot both be zero. Success requires `norm2(b-A*x) <= tol*norm2(b)+atol`. |
-| `im` | Optional restart length from 2 through `max(2,N)`, default `max(2,min(N,30))`. This backend has no restart limit of 50. Length 1 is rejected because SPARSKIT silently replaces it with 15; scalar systems use length 2. |
+| `im` | Optional restart length from 1 through `max(2,N)`, default `max(2,min(N,30))`. This backend has no restart limit of 50. Length 1 is GMRES(1). |
 | `maxits` | Optional positive budget for backend-requested matrix products, default 300. Includes initial/restart residual products, but not the final wrapper residual check or preconditioner applications. It is not a count of Krylov steps. |
 | `x0` | Optional finite N-element initial guess, preserved; omitted means zero. |
 | `flag` | Optional library status. `LA_NO_ERROR` requires a verified original-system residual. Invalid inputs, shape errors, workspace overflow/allocation failure, invalid callbacks, or nonconvergence return the documented `LA_*` errors. Omitting `flag` makes errors terminate with `error stop`, even when `info` is supplied. |
 | `info` | Optional `iterative_solver_info` output, reset and populated on every return. |
 
 Diagnostics contain `status` (the same library code as `flag`), `backend_status`
-(SPARSKIT's raw termination code, or -1 for a wrapper-enforced budget),
+(the native termination code, or -1 for a wrapper-enforced budget),
 `matvecs` (all actual A applications, including final verification),
 `preconditioner_applications`, `residual_norm`, `target_residual`, and `converged`.
 The residual is independently checked even after an Arnoldi breakdown, which
@@ -208,7 +208,7 @@ evaluated safely, `residual_norm` is initialized to `huge(0.0d0)`.
 its `size` and `apply` bindings provide matrix products. Rectangular operators
 can be constructed, but GMRES rejects them. `ilu_preconditioner(lu, ju)` validates
 and owns copies of prepared MSR factors and upper-row pointers. Its `apply`
-binding performs LUSOL only, not an inner iterative solve. Both adapters require
+binding performs the MSR triangular solves only, not an inner iterative solve. Both adapters require
 correctly sized, nonoverlapping input/output vectors; invalid construction or
 direct binding calls use `error stop`. Default-constructed adapters have size
 zero until initialized. Changing or releasing source arrays after construction
@@ -220,10 +220,16 @@ callback inputs and outputs, checks workspace slices for bounds and overlap,
 and checks 32-bit backend workspace arithmetic before allocating. Krylov memory
 scales as `O(N*im + im**2)`.
 
-**Concurrency:** the bundled reverse-communication GMRES contains saved backend
-state. Complete solves must be serialized, and callbacks must not recursively
-invoke this backend. Read-only operators and separate caller workspaces do not
-make this particular SPARSKIT implementation reentrant.
+**Concurrency:** the GMRES backend keeps all Krylov state in local allocations.
+Solves may run concurrently when each call uses its own output arguments and
+the operator callbacks are safe to call concurrently.
+
+**OpenMP:** the CMake build requires OpenMP. The CSR matrix-vector product, the
+level-scheduled ILU/LU triangular solves, and the GMRES dot products and norms
+run in parallel once the problem is large enough to benefit. Control the thread
+count with `OMP_NUM_THREADS`. FPM builds do not enable OpenMP automatically; pass
+`-fopenmp` on the command line, for example `fpm build --flag "-fopenmp"` and
+`fpm test --flag "-fopenmp"`.
 
 ## External Libraries
 Here is a list of external code libraries utilized by this library.
@@ -231,7 +237,6 @@ Here is a list of external code libraries utilized by this library.
 - [LAPACK](http://www.netlib.org/lapack/)
 - [ARPACK](https://github.com/opencollab/arpack-ng)
 - [QRUpdate](https://sourceforge.net/projects/qrupdate/)
-- [SPARSKIT](https://www-users.cse.umn.edu/~saad/software/SPARSKIT/)
 
 When building with CMake, these dependencies do not necessarily have to be pre-installed.  The build will initially look for installed items, but if not found, will then download and build the latest version as part of the build process.  When building with FPM, however, BLAS, LAPACK, and ARPACK must already be installed on the system as FPM does not build missing dependencies (see [Building LINALG](#building-linalg)).
 

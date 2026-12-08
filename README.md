@@ -227,9 +227,7 @@ the operator callbacks are safe to call concurrently.
 **OpenMP:** the CMake build requires OpenMP. The CSR matrix-vector product, the
 level-scheduled ILU/LU triangular solves, and the GMRES dot products and norms
 run in parallel once the problem is large enough to benefit. Control the thread
-count with `OMP_NUM_THREADS`. FPM builds do not enable OpenMP automatically; pass
-`-fopenmp` on the command line, for example `fpm build --flag "-fopenmp"` and
-`fpm test --flag "-fopenmp"`.
+count with `OMP_NUM_THREADS`.
 
 ## External Libraries
 Here is a list of external code libraries utilized by this library.

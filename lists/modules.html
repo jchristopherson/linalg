@@ -120,59 +120,75 @@ implementation; read-only callbacks alone do not ensure reentrancy.</p></td>
                  <td><p>Defines error types and error-reporting utilities for the library.</p></td>
                </tr>
 <!---->			   <tr class="active">
+                 <td><a href='..\module\linalg_gmres.html'>linalg_gmres</a></td>
+                 <td><a href='..\sourcefile\linalg_gmres.f90.html'>linalg_gmres.f90</a></td>
+                 <td><p>Native restarted GMRES with right preconditioning. All Krylov state is
+call-local, so independent solves do not share mutable data. The solver
+applies only the operators it is given and never forms the matrix.</p></td>
+               </tr>
+<!--active-->			   <tr class="">
                  <td><a href='..\module\linalg_inverse.html'>linalg_inverse</a></td>
                  <td><a href='..\sourcefile\linalg_inverse.f90.html'>linalg_inverse.f90</a></td>
                  <td><p>Provides matrix inverse and Moore-Penrose pseudoinverse routines.</p></td>
                </tr>
-<!--active-->			   <tr class="">
+<!---->			   <tr class="active">
                  <td><a href='..\module\linalg_iterative_solvers.html'>linalg_iterative_solvers</a></td>
                  <td><a href='..\sourcefile\linalg_iterative_solvers.f90.html'>linalg_iterative_solvers.f90</a></td>
-                 <td><p>Storage-independent iterative solves using SPARSKIT reverse communication.
-The bundled GMRES backend uses SAVE state. Entire solves must be
-serialized; nested solves using this backend from callbacks are forbidden.</p></td>
+                 <td><p>Storage-independent iterative solves. GMRES is implemented natively in
+LINALG_GMRES with all iteration state held in call-local storage, so
+independent solves do not share mutable data. The ILUT preconditioner
+uses the native factorization and triangular solves in
+LINALG_SPARSE_KERNELS.</p></td>
                </tr>
-<!---->			   <tr class="active">
+<!--active-->			   <tr class="">
                  <td><a href='..\module\linalg_least_squares.html'>linalg_least_squares</a></td>
                  <td><a href='..\sourcefile\linalg_least_squares.f90.html'>linalg_least_squares.f90</a></td>
                  <td><p>Provides dense least-squares solvers for full-rank and rank-deficient systems.</p></td>
                </tr>
-<!--active-->			   <tr class="">
+<!---->			   <tr class="active">
                  <td><a href='..\module\linalg_linear_operators.html'>linalg_linear_operators</a></td>
                  <td><a href='..\sourcefile\linalg_linear_operators.f90.html'>linalg_linear_operators.f90</a></td>
                  <td><p>Defines storage-independent real operators and prepared linear solvers.
 ARPACK uses operator applications for matrix products and prepared
 solvers for generalized and shift-invert eigenvalue problems.</p></td>
                </tr>
-<!---->			   <tr class="active">
+<!--active-->			   <tr class="">
                  <td><a href='..\module\linalg_lq.html'>linalg_lq</a></td>
                  <td><a href='..\sourcefile\linalg_lq.f90.html'>linalg_lq.f90</a></td>
                  <td><p>Provides LQ factorization, factor formation, multiplication, and solvers.</p></td>
                </tr>
-<!--active-->			   <tr class="">
+<!---->			   <tr class="active">
                  <td><a href='..\module\linalg_lu.html'>linalg_lu</a></td>
                  <td><a href='..\sourcefile\linalg_lu.f90.html'>linalg_lu.f90</a></td>
                  <td><p>Provides LU factorization, factor extraction, and linear-system solvers.</p></td>
                </tr>
-<!---->			   <tr class="active">
+<!--active-->			   <tr class="">
                  <td><a href='..\module\linalg_qr.html'>linalg_qr</a></td>
                  <td><a href='..\sourcefile\linalg_qr.f90.html'>linalg_qr.f90</a></td>
                  <td><p>Provides QR factorization, updates, factor formation, and least-squares 
 solvers.</p></td>
                </tr>
-<!--active-->			   <tr class="">
+<!---->			   <tr class="active">
                  <td><a href='..\module\linalg_rz.html'>linalg_rz</a></td>
                  <td><a href='..\sourcefile\linalg_rz.f90.html'>linalg_rz.f90</a></td>
                  <td><p>Provides RZ factorization and multiplication by its orthogonal or unitary factor.</p></td>
                </tr>
-<!---->			   <tr class="active">
+<!--active-->			   <tr class="">
                  <td><a href='..\module\linalg_sorting.html'>linalg_sorting</a></td>
                  <td><a href='..\sourcefile\linalg_sorting.f90.html'>linalg_sorting.f90</a></td>
                  <td><p>Provides sorting routines for real and complex arrays.</p></td>
                </tr>
-<!--active-->			   <tr class="">
+<!---->			   <tr class="active">
                  <td><a href='..\module\linalg_sparse.html'>linalg_sparse</a></td>
                  <td><a href='..\sourcefile\linalg_sparse.f90.html'>linalg_sparse.f90</a></td>
                  <td><p>Provides sparse matrix types, conversions, arithmetic, and iterative or direct solvers.</p></td>
+               </tr>
+<!--active-->			   <tr class="">
+                 <td><a href='..\module\linalg_sparse_kernels.html'>linalg_sparse_kernels</a></td>
+                 <td><a href='..\sourcefile\linalg_sparse_kernels.f90.html'>linalg_sparse_kernels.f90</a></td>
+                 <td><p>Native CSR and MSR kernels that replace the SPARSKIT routines formerly
+used by LINALG_SPARSE and LINALG_LU. Routines operate on raw arrays with
+1-based pointers and assume the caller has validated the storage.</p></td>
                </tr>
 <!---->			   <tr class="active">
                  <td><a href='..\module\linalg_svd.html'>linalg_svd</a></td>
@@ -196,13 +212,7 @@ solvers.</p></td>
 The routines support rank-one updates and downdates for QR
 factorizations in both real and complex arithmetic.</p></td>
                </tr>
-<!---->			   <tr class="active">
-                 <td><a href='..\module\sparskit.html'>sparskit</a></td>
-                 <td><a href='..\sourcefile\sparskit.f90.html'>sparskit.f90</a></td>
-                 <td><p>An interface to the SPARSKIT library available at
-https://www-users.cse.umn.edu/~saad/software/SPARSKIT/.</p></td>
-               </tr>
-<!--active-->			 </tbody></table>
+<!---->			 </tbody></table>
              
         </div>
       </div>
@@ -218,7 +228,7 @@ https://www-users.cse.umn.edu/~saad/software/SPARSKIT/.</p></td>
             <p class="text-end">
               Documentation generated by
               <a href="https://github.com/Fortran-FOSS-Programmers/ford">FORD</a>
- on 2026-11-05 06:48              </p>
+ on 2026-12-08 11:31              </p>
           </div>
         </div>
         <br>

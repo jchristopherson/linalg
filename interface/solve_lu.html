@@ -74,7 +74,7 @@
             <li class="list-inline-item" id="statements"><i class="fa fa-list-ol"></i>
               <a data-bs-toggle="tooltip"
                  data-bs-placement="bottom" data-html="true"
-                 title="<p> 0.0% of total for procedures.</p>Including implementation: 113 statements,  0.3% of total for procedures.">7 statements</a>
+                 title="<p> 0.0% of total for procedures.</p>Including implementation: 115 statements,  0.3% of total for procedures.">7 statements</a>
             </li>
 
             <li class="list-inline-item" id="source-file">
@@ -173,7 +173,7 @@
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-a~219"></span>
+              <span class="anchor" id="variable-a~139"></span>
               real(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -203,7 +203,7 @@
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-b~116"></span>
+              <span class="anchor" id="variable-b~70"></span>
               real(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -247,7 +247,7 @@
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-a~220"></span>
+              <span class="anchor" id="variable-a~140"></span>
               complex(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -277,7 +277,7 @@
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-b~117"></span>
+              <span class="anchor" id="variable-b~71"></span>
               complex(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -321,7 +321,7 @@
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-a~221"></span>
+              <span class="anchor" id="variable-a~141"></span>
               real(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -351,7 +351,7 @@
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-b~118"></span>
+              <span class="anchor" id="variable-b~72"></span>
               real(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -395,7 +395,7 @@
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-a~222"></span>
+              <span class="anchor" id="variable-a~142"></span>
               complex(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -425,7 +425,7 @@
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-b~119"></span>
+              <span class="anchor" id="variable-b~73"></span>
               complex(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -451,13 +451,14 @@
   </div>
 
             <div class="card">
-    <div class="card-header codesum"><span class="anchor" id="proc-csr_lu_solve"></span> <h3>private pure function csr_lu_solve(lu, ju, b) result(x)  
+    <div class="card-header codesum"><span class="anchor" id="proc-csr_lu_solve"></span> <h3>private  function csr_lu_solve(lu, ju, b) result(x)  
 </h3></div>
     <div class="card-body">
-        <p>Applies the combined triangular factors with SPARSKIT LUSOL. If the
-factors came from ILUT, this solves the incomplete-factor system only;
-use PGMRES_SOLVE or SPARSE_LU_FACTORIZATION for the original CSR system.
-Malformed factors use ERROR STOP; singular/nonfinite factors yield NaNs.</p>
+        <p>Applies the combined triangular factors with the level-scheduled MSR
+solve. If the factors came from ILUT, this solves the incomplete-factor
+system only; use PGMRES_SOLVE or SPARSE_LU_FACTORIZATION for the
+original CSR system. Malformed factors use ERROR STOP; singular or
+nonfinite factors yield NaNs.</p>
 
   <h4>Arguments</h4>
       <table class="table table-striped varlist">
@@ -472,7 +473,7 @@ Malformed factors use ERROR STOP; singular/nonfinite factors yield NaNs.</p>
     <tbody>
         <tr>
             <td>
-              <span class="anchor" id="variable-lu~15"></span>
+              <span class="anchor" id="variable-lu~10"></span>
               class(<a href='..\type\msr_matrix.html'>msr_matrix</a>),
             </td>
 <td>intent(in)</td>
@@ -487,7 +488,7 @@ Malformed factors use ERROR STOP; singular/nonfinite factors yield NaNs.</p>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-ju~16"></span>
+              <span class="anchor" id="variable-ju~4"></span>
               integer,
             </td>
 <td>intent(in),</td>
@@ -502,7 +503,7 @@ Malformed factors use ERROR STOP; singular/nonfinite factors yield NaNs.</p>
         </tr>
         <tr>
             <td>
-              <span class="anchor" id="variable-b~120"></span>
+              <span class="anchor" id="variable-b~74"></span>
               real(kind=real64),
             </td>
 <td>intent(in),</td>
@@ -542,7 +543,7 @@ yield NaNs, preserving legacy propagation. No GMRES refinement occurs.</p>
             <p class="text-end">
               Documentation generated by
               <a href="https://github.com/Fortran-FOSS-Programmers/ford">FORD</a>
- on 2026-11-05 06:48              </p>
+ on 2026-12-08 11:31              </p>
           </div>
         </div>
         <br>

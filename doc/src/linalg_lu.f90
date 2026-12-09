@@ -7,7 +7,8 @@ module linalg_lu
     use linalg_sparse
     use linalg_basic
     use lapack
-    use sparskit
+    use linalg_sparse_kernels, only : ilut_factor_arrays, triangular_schedule, &
+        msr_schedule_arrays, msr_lu_solve_scheduled
     use ieee_arithmetic, only : ieee_value, ieee_quiet_nan, ieee_is_finite
     use linalg_types
     implicit none
@@ -405,7 +406,7 @@ end subroutine
 
 subroutine sluf_get_factored_form(this, lu, ju, flag)
     !! Copies the ILUT preconditioner, preparing it if needed. These are not
-    !! exact factors of A; using LUSOL alone is not the complete system solve.
+    !! exact factors of A; using the triangular solve alone is not the complete system solve.
     class(sparse_lu_factorization), intent(inout) :: this
         !! Solver whose preconditioner may be prepared and then copied.
     type(msr_matrix), intent(out) :: lu
@@ -1064,7 +1065,7 @@ end subroutine
 
 ! ------------------------------------------------------------------------------
 pure function validate_csr_factor_input(a) result(flag)
-    !! Validates CSR storage before passing raw arrays to SPARSKIT ILUT.
+    !! Validates CSR storage before passing raw arrays to the ILUT factorization.
     class(csr_matrix), intent(in) :: a
         !! Matrix to inspect without modification. Rows may be unsorted, but
         !! column indices within each row must be unique and in range.
@@ -1092,8 +1093,8 @@ pure function validate_csr_factor_input(a) result(flag)
 end function
 
 pure subroutine csr_lu_factor(a, lu, ju, droptol, flag)
-    !! Builds incomplete LU factors using SPARSKIT ILUT. These approximate
-    !! factors are intended for preconditioning, not an exact direct solve.
+    !! Builds incomplete LU factors using native ILUT with dual dropping. These
+    !! approximate factors are intended for preconditioning, not an exact solve.
     !! A detected zero pivot retains the legacy NaN-valued factor output.
     class(csr_matrix), intent(in) :: a
         !! Nonempty square CSR matrix, copied into neither dense storage nor A.
@@ -1115,9 +1116,9 @@ pure subroutine csr_lu_factor(a, lu, ju, droptol, flag)
         !! errors use ERROR STOP; a zero pivot retains the legacy NaN output.
 
     ! Local Variables
-    integer :: i, m, n, nn, nnz, lfil, iwk, ierr
-    integer, allocatable, dimension(:) :: jlu, jw
-    real(real64), allocatable, dimension(:) :: alu, w
+    integer :: i, m, n, nn, nnz, lfil, ierr
+    integer, allocatable, dimension(:) :: lu_ind, ju_local
+    real(real64), allocatable, dimension(:) :: lu_val
     real(real64) :: dt, nan
     
     ! Initialization
@@ -1148,84 +1149,50 @@ pure subroutine csr_lu_factor(a, lu, ju, droptol, flag)
         error stop ierr
     end if
 
-    ! Parameter Determination
+    ! Parameter Determination: the fill limit is the widest input row
     lfil = 1
     do i = 1, m
         lfil = max(lfil, a%row_indices(i+1) - a%row_indices(i))
     end do
-    iwk = max(n + 1, lfil * m + 1, nnz)
 
-    ! Local Memory Allocation
-    allocate(alu(iwk), w(n+1), jlu(iwk), jw(2 * n))
+    ! Factorization: the native kernel sizes its own factor storage
+    call ilut_factor_arrays(n, a%values, a%column_indices, a%row_indices, &
+        lfil, dt, lu_val, lu_ind, ju_local, ierr)
 
-    ! Factorization
-    do
-        ! Factor the matrix
-        call ilut(n, a%values, a%column_indices, a%row_indices, lfil, dt, &
-            alu, jlu, ju, iwk, w, jw, ierr)
-
-        ! Check the error flag
-        if (ierr == 0) then
-            ! Success
-            exit
-        else if (ierr > 0) then
-            ! WARNING: Singular matrix - a zero pivot was found at step IERR.
-            ! Return a structurally valid, but NaN-valued, diagonal factor so
-            ! that the condition propagates into any subsequent solution.
-            nan = ieee_value(nan, ieee_quiet_nan)
-            lu%m = m
-            lu%n = n
-            lu%nnz = 0
-            allocate(lu%values(m + 1), source = nan)
-            allocate(lu%indices(m + 1), source = m + 2)
-            ju = m + 2
-            if (present(flag)) flag = LA_SINGULAR_MATRIX_ERROR
+    ! Check the error flag
+    if (ierr > 0) then
+        ! WARNING: Singular matrix - a zero pivot was found at step IERR.
+        ! Return a structurally valid, but NaN-valued, diagonal factor so
+        ! that the condition propagates into any subsequent solution.
+        nan = ieee_value(nan, ieee_quiet_nan)
+        lu%m = m
+        lu%n = n
+        lu%nnz = 0
+        allocate(lu%values(m + 1), source = nan)
+        allocate(lu%indices(m + 1), source = m + 2)
+        ju = m + 2
+        if (present(flag)) flag = LA_SINGULAR_MATRIX_ERROR
+        return
+    else if (ierr == -5) then
+        ! Zero row encountered; validation rejects these, so this is defensive
+        if (present(flag)) then
+            flag = LA_SINGULAR_MATRIX_ERROR
             return
-        else if (ierr == -1) then
-            ! The input matrix is not formatted correctly
-            if (present(flag)) then
-                flag = LA_MATRIX_FORMAT_ERROR
-                return
-            end if
-            error stop LA_MATRIX_FORMAT_ERROR
-        else if (ierr == -2 .or. ierr == -3) then
-            ! ALU and JLU are too small - try something larger
-            ! This is the main reason for the loop - to offload worrying about
-            ! workspace size from the user
-            iwk = iwk + max(m + n, iwk / 2)
-            deallocate(alu)
-            deallocate(jlu)
-            allocate(alu(iwk), jlu(iwk))
-        else if (ierr == -4) then
-            ! Illegal value for LFIL - reset and try again
-            lfil = n
-        else if (ierr == -5) then
-            ! Zero row encountered
-            if (present(flag)) then
-                flag = LA_SINGULAR_MATRIX_ERROR
-                return
-            end if
-            error stop LA_MATRIX_FORMAT_ERROR
-        else
-            ! We should never get here, but just in case
-            if (present(flag)) then
-                flag = LA_INVALID_OPERATION_ERROR
-                return
-            end if
-            error stop LA_INVALID_OPERATION_ERROR
         end if
-    end do
+        error stop LA_MATRIX_FORMAT_ERROR
+    end if
 
     ! Determine the actual number of non-zero elements
-    nnz = jlu(m+1) - 1
+    nnz = lu_ind(m+1) - 1
 
     ! Copy the contents to the output arrays
+    ju = ju_local
     lu%m = m
     lu%n = n
     lu%nnz = nnz
     nn = nnz
-    allocate(lu%values(nn), source = alu(:nn))
-    allocate(lu%indices(nn), source = jlu(:nn))
+    allocate(lu%values(nn), source = lu_val(:nn))
+    allocate(lu%indices(nn), source = lu_ind(:nn))
     ! The unused MSR separator must be defined for whole-array finite checks.
     lu%values(n + 1) = 0.0d0
 end subroutine
@@ -1560,11 +1527,12 @@ pure function solve_lu_vec_cmplx(a, ipvt, b) result(x)
 end function
 
 ! ------------------------------------------------------------------------------
-pure function csr_lu_solve(lu, ju, b) result(x)
-    !! Applies the combined triangular factors with SPARSKIT LUSOL. If the
-    !! factors came from ILUT, this solves the incomplete-factor system only;
-    !! use PGMRES_SOLVE or SPARSE_LU_FACTORIZATION for the original CSR system.
-    !! Malformed factors use ERROR STOP; singular/nonfinite factors yield NaNs.
+function csr_lu_solve(lu, ju, b) result(x)
+    !! Applies the combined triangular factors with the level-scheduled MSR
+    !! solve. If the factors came from ILUT, this solves the incomplete-factor
+    !! system only; use PGMRES_SOLVE or SPARSE_LU_FACTORIZATION for the
+    !! original CSR system. Malformed factors use ERROR STOP; singular or
+    !! nonfinite factors yield NaNs.
     class(msr_matrix), intent(in) :: lu
         !! Nonempty square MSR factors, with inverse U pivots on the diagonal.
     integer, intent(in), dimension(:) :: ju
@@ -1577,6 +1545,7 @@ pure function csr_lu_solve(lu, ju, b) result(x)
 
     ! Local Variables
     integer :: m, n, info
+    type(triangular_schedule) :: sched
     
     ! Initialization
     m = size(lu, 1)
@@ -1603,7 +1572,8 @@ pure function csr_lu_solve(lu, ju, b) result(x)
 
     ! Process
     allocate(x(m), source = b)
-    call lusol(m, b, x, lu%values, lu%indices, ju)
+    call msr_schedule_arrays(m, lu%indices, ju, sched)
+    call msr_lu_solve_scheduled(m, b, x, lu%values, lu%indices, ju, sched)
 end function
 
 ! ------------------------------------------------------------------------------

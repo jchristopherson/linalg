@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(
   linalg
   LANGUAGES Fortran C
-  VERSION 3.0.1
+  VERSION 4.0.0
 )
 set(CMAKE_Fortran_STANDARD 2018)
 set(CMAKE_Fortran_STANDARD_REQUIRED TRUE)
@@ -35,4 +35,11 @@ option(BUILD_LINALG_EXAMPLES "Build LINALG examples.")
 message(STATUS "Build LINALG examples: ${BUILD_LINALG_EXAMPLES}")
 if (${BUILD_LINALG_EXAMPLES})
   add_subdirectory(examples)
+endif()
+
+# Benchmarks
+option(BUILD_LINALG_BENCHMARKS "Build LINALG benchmarks.")
+message(STATUS "Build LINALG benchmarks: ${BUILD_LINALG_BENCHMARKS}")
+if (${BUILD_LINALG_BENCHMARKS})
+  add_subdirectory(benchmarks)
 endif()

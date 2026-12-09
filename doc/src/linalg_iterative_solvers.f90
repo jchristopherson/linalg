@@ -1,18 +1,26 @@
 module linalg_iterative_solvers
-    !! Storage-independent iterative solves using SPARSKIT reverse communication.
-    !! The bundled GMRES backend uses SAVE state. Entire solves must be
-    !! serialized; nested solves using this backend from callbacks are forbidden.
+    !! Storage-independent iterative solves. GMRES is implemented natively in
+    !! LINALG_GMRES with all iteration state held in call-local storage, so
+    !! independent solves do not share mutable data. The ILUT preconditioner
+    !! uses the native factorization and triangular solves in
+    !! LINALG_SPARSE_KERNELS.
     use iso_fortran_env, only : int32, int64, real64
     use ieee_arithmetic, only : ieee_is_finite
     use linalg_linear_operators, only : linear_operator
     use linalg_sparse, only : csr_matrix, msr_matrix, size, matmul, &
         validate_csr_storage, validate_msr_lu
     use linalg_errors
-    use sparskit, only : gmres, lusol
+    use linalg_gmres, only : gmres_restarted
+    use linalg_sparse_kernels, only : triangular_schedule, &
+        msr_schedule_arrays, msr_lu_solve_scheduled
     implicit none
     private
     public :: gmres_solve, iterative_solver_info
     public :: csr_operator, ilu_preconditioner
+
+    integer, parameter :: csr_op_omp_min_nnz = 10000
+        !! Stored-entry count above which the CSR matvec runs in parallel.
+        !! Matches the threshold used by the sparse GMRES operator.
 
     type, extends(linear_operator) :: csr_operator
         !! Read-only operator owning a validated CSR copy. Construction copies
@@ -34,11 +42,13 @@ module linalg_iterative_solvers
             !! Owned combined triangular factors with inverse U pivots.
         integer, allocatable, private :: upper_rows(:)
             !! Owned pointers separating strict lower and upper entries.
+        type(triangular_schedule), private :: sched
+            !! Level sets for the triangular solves, built once at construction.
     contains
         procedure :: size => ilu_op_size
             !! Queries the square dimensions of the prepared preconditioner.
         procedure :: apply => ilu_op_apply
-            !! Applies the fixed approximate inverse with SPARSKIT LUSOL.
+            !! Applies the fixed approximate inverse by ILUT triangular solves.
     end type
 
     interface csr_operator
@@ -56,9 +66,10 @@ module linalg_iterative_solvers
         integer :: status = LA_NO_ERROR
             !! Library status returned through FLAG; zero denotes success.
         integer :: backend_status = 0
-            !! Last SPARSKIT termination code, or -1 if the wrapper enforces
-            !! its product budget. Zero also means the backend was not invoked;
-            !! inspect STATUS and CONVERGED to distinguish those cases.
+            !! Iteration termination code: 0 when the iteration met its residual
+            !! test, or -1 when the product budget stopped it. Zero also appears
+            !! on early exits such as invalid callback output, so inspect STATUS
+            !! and CONVERGED to distinguish those cases.
         integer :: matvecs = 0
             !! Actual A applications, including the final true-residual check.
         integer :: preconditioner_applications = 0
@@ -99,7 +110,7 @@ pure function csr_op_size(this, dim) result(rst)
 end function
 
 subroutine csr_op_apply(this, x, y)
-    !! Computes Y=A*X using validated CSR storage, without allocating Y.
+    !! Computes Y=A*X row by row from validated CSR storage, without allocating Y.
     class(csr_operator), intent(in) :: this
         !! Initialized read-only coefficient matrix.
     real(real64), intent(in) :: x(:)
@@ -107,11 +118,26 @@ subroutine csr_op_apply(this, x, y)
     real(real64), intent(out) :: y(:)
         !! Caller-owned product with THIS%SIZE(1) elements. Incorrect dimensions,
         !! uninitialized storage, or nonfinite X use ERROR STOP.
+    integer :: i, p, nnz, nrows
+        !! Loop indices, stored-entry count, and row count.
+
     if (this%size(1) < 1 .or. this%size(2) < 1) error stop LA_NOT_INITIALIZED_ERROR
     if (size(x) /= this%size(2) .or. size(y) /= this%size(1)) &
         error stop LA_MATRIX_DIMENSION_ERROR
     if (.not.all(ieee_is_finite(x))) error stop LA_INVALID_INPUT_ERROR
-    y = matmul(this%matrix, x)
+
+    nrows = this%size(1)
+    nnz = this%matrix%row_indices(nrows+1) - 1
+    ! Rows are independent, so each thread writes a disjoint set of Y entries.
+    !$omp parallel do default(shared) private(i, p) schedule(static) &
+    !$omp if(nnz >= csr_op_omp_min_nnz)
+    do i = 1, nrows
+        y(i) = 0.0d0
+        do p = this%matrix%row_indices(i), this%matrix%row_indices(i+1) - 1
+            y(i) = y(i) + this%matrix%values(p) * x(this%matrix%column_indices(p))
+        end do
+    end do
+    !$omp end parallel do
 end subroutine
 
 pure function ilu_op_init(lu, ju) result(rst)
@@ -129,6 +155,7 @@ pure function ilu_op_init(lu, ju) result(rst)
     if (status /= LA_NO_ERROR) error stop status
     rst%factors = lu
     rst%upper_rows = ju
+    call msr_schedule_arrays(size(lu, 1), lu%indices, ju, rst%sched)
 end function
 
 pure function ilu_op_size(this, dim) result(rst)
@@ -155,8 +182,8 @@ subroutine ilu_op_apply(this, x, y)
     if (size(x) /= this%size(2) .or. size(y) /= this%size(1)) &
         error stop LA_MATRIX_DIMENSION_ERROR
     if (.not.all(ieee_is_finite(x))) error stop LA_INVALID_INPUT_ERROR
-    call lusol(this%size(1), x, y, this%factors%values, &
-        this%factors%indices, this%upper_rows)
+    call msr_lu_solve_scheduled(this%size(1), x, y, this%factors%values, &
+        this%factors%indices, this%upper_rows, this%sched)
 end subroutine
 
 subroutine gmres_solve(a, b, x, preconditioner, tol, atol, im, maxits, x0, flag, info)
@@ -165,9 +192,10 @@ subroutine gmres_solve(a, b, x, preconditioner, tol, atol, im, maxits, x0, flag,
     !! needed. All callbacks must represent fixed linear maps during a solve.
     !! Nonfinite callback outputs are rejected, but callbacks must manage their
     !! own failures because LINEAR_OPERATOR%APPLY has no status argument.
-    !! The original residual is checked independently of SPARSKIT's estimates,
+    !! The original residual is checked independently of the Arnoldi estimates,
     !! including after a reported Arnoldi breakdown (which may be convergence).
-    !! This routine is NOT reentrant because the bundled backend uses SAVE.
+    !! All Krylov state is local, so concurrent solves are safe as long as each
+    !! call uses its own operator and output arguments.
     class(linear_operator), intent(in) :: a
         !! Fixed real N-by-N operator, with N positive. APPLY and SIZE must not
         !! modify shared data or invoke this GMRES backend recursively.
@@ -188,9 +216,8 @@ subroutine gmres_solve(a, b, x, preconditioner, tol, atol, im, maxits, x0, flag,
         !! Finite nonnegative absolute residual tolerance, default zero.
         !! TOL and ATOL must not both be zero.
     integer, intent(in), optional :: im
-        !! Restart length in [2,MAX(2,N)], default MAX(2,MIN(N,30)). There is
-        !! no legacy PGMRES limit of 50. One is rejected because this backend
-        !! silently replaces lengths <=1 with 15. Scalar systems use length 2.
+        !! Restart length in [1,MAX(2,N)], default MAX(2,MIN(N,30)). There is
+        !! no legacy PGMRES limit of 50. Length 1 is GMRES(1).
     integer, intent(in), optional :: maxits
         !! Positive budget for backend-requested A products, default 300.
         !! Includes initial/restart residual products, not preconditioner calls
@@ -210,12 +237,10 @@ subroutine gmres_solve(a, b, x, preconditioner, tol, atol, im, maxits, x0, flag,
         !! Diagnostics, reset and populated even when a supplied FLAG reports
         !! failure. Counts include only callbacks that were actually performed.
     type(iterative_solver_info) :: details
-    integer :: ipar(16)
     integer :: order, restart, budget, status, allocation_status
-    integer :: input_start, output_start, backend_products
     integer(int64) :: basis, workspace_length
-    real(real64) :: fpar(16), relative_tol, absolute_tol, rhs_norm
-    real(real64), allocatable :: workspace(:), residual(:)
+    real(real64) :: relative_tol, absolute_tol, rhs_norm
+    real(real64), allocatable :: residual(:)
 
     order = a%size(1)
     restart = max(2, min(order, 30))
@@ -239,7 +264,7 @@ subroutine gmres_solve(a, b, x, preconditioner, tol, atol, im, maxits, x0, flag,
     else if (relative_tol < 0.0d0 .or. relative_tol >= 1.0d0 .or. &
         absolute_tol < 0.0d0 .or. &
         (relative_tol == 0.0d0 .and. absolute_tol == 0.0d0) .or. &
-        restart < 2 .or. restart > max(2, order) .or. budget < 1) then
+        restart < 1 .or. restart > max(2, order) .or. budget < 1) then
         status = LA_INVALID_INPUT_ERROR
     end if
     if (present(x0)) then
@@ -275,79 +300,25 @@ subroutine gmres_solve(a, b, x, preconditioner, tol, atol, im, maxits, x0, flag,
         call report_gmres_result(details, flag, info)
         return
     end if
-    allocate(x(order), workspace(int(workspace_length)), residual(order), &
-        stat = allocation_status)
+    allocate(x(order), stat = allocation_status)
     if (allocation_status /= 0) then
-        if (allocated(x)) deallocate(x)
         details%status = LA_OUT_OF_MEMORY_ERROR
         call report_gmres_result(details, flag, info)
         return
     end if
     x = 0.0d0
     if (present(x0)) x = x0
-    workspace = 0.0d0
-    ipar = 0
-    fpar = 0.0d0
-    ipar(2) = 0
-    if (present(preconditioner)) ipar(2) = 2
-    ipar(3) = 2
-    ipar(4) = int(workspace_length)
-    ipar(5) = restart
-    ipar(6) = budget
-    fpar(1) = relative_tol
-    fpar(2) = absolute_tol
-    backend_products = 0
-
-    do
-        call gmres(order, b, x, ipar, fpar, workspace)
-        if (ipar(1) <= 0) exit
-        input_start = ipar(8)
-        output_start = ipar(9)
-        if (input_start < 1 .or. output_start < 1 .or. &
-            input_start > size(workspace)-order+1 .or. &
-            output_start > size(workspace)-order+1) then
-            status = LA_INVALID_OPERATION_ERROR
-            exit
-        end if
-        if (abs(input_start-output_start) < order) then
-            status = LA_INVALID_OPERATION_ERROR
-            exit
-        end if
-        if (.not.all(ieee_is_finite(workspace(input_start:input_start+order-1)))) then
-            status = LA_INVALID_OPERATION_ERROR
-            exit
-        end if
-        select case (ipar(1))
-        case (1)
-            if (backend_products >= budget) then
-                ipar(1) = -1
-                status = LA_CONVERGENCE_ERROR
-                exit
-            end if
-            call a%apply(workspace(input_start:input_start+order-1), &
-                workspace(output_start:output_start+order-1))
-            backend_products = backend_products + 1
-            details%matvecs = details%matvecs + 1
-        case (5)
-            if (.not.present(preconditioner)) then
-                status = LA_INVALID_OPERATION_ERROR
-                exit
-            end if
-            call preconditioner%apply(workspace(input_start:input_start+order-1), &
-                workspace(output_start:output_start+order-1))
-            details%preconditioner_applications = details%preconditioner_applications + 1
-        case default
-            status = LA_INVALID_OPERATION_ERROR
-            exit
-        end select
-        if (.not.all(ieee_is_finite(workspace(output_start:output_start+order-1)))) then
-            status = LA_INVALID_OPERATION_ERROR
-            exit
-        end if
-    end do
-    details%backend_status = ipar(1)
-
+    call gmres_restarted(a, b, x, details%target_residual, restart, budget, &
+        present(x0), preconditioner, details%matvecs, &
+        details%preconditioner_applications, details%backend_status, status)
+    if (status == LA_OUT_OF_MEMORY_ERROR) then
+        deallocate(x)
+        details%status = status
+        call report_gmres_result(details, flag, info)
+        return
+    end if
     if (status /= LA_INVALID_OPERATION_ERROR .and. all(ieee_is_finite(x))) then
+        allocate(residual(order))
         call a%apply(x, residual)
         details%matvecs = details%matvecs + 1
         residual = b - residual

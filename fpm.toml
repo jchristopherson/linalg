@@ -1,5 +1,5 @@
 name = "linalg"
-version = "3.0.1"
+version = "4.0.0"
 license = "MIT"
 author = "Jason Christopherson"
 maintainer = "Jason Christopherson"
@@ -9,6 +9,9 @@ homepage = "https://github.com/jchristopherson/linalg"
 
 [library]
 source-dir = "src"
+
+[dependencies]
+openmp = "*"
 
 [fortran]
 source-form = "default"

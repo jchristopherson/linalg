@@ -533,8 +533,15 @@ contains
             print '(A)', "Test Failed: SVD Factorization Type Skinny In-Place"
         end if
 
-        ! Underdetermined (wide) system: minimum-norm solution X = V S^+ U**T B
+        ! Underdetermined (wide) system: minimum-norm solution X = V S^+ U**T B.
+        ! Random draws can be exactly rank deficient, in which case B need not lie
+        ! in the range of WIDE and the residual check is invalid.  A diagonal shift
+        ! makes the leading 5x5 block strictly diagonally dominant, so WIDE has full
+        ! row rank for any draw with entries bounded by one in magnitude.
         wide = transpose(a)
+        do i = 1, n
+            wide(i,i) = wide(i,i) + 6.0d0
+        end do
         b_wide = 1.0d0
         fac_wide = svd_factorization(wide, skinny_u = .true., skinny_v = .true.)
         x_wide = fac_wide%solve(b_wide, flag)

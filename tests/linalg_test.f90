@@ -476,11 +476,17 @@ program main
     rst = test_csr_solver_validation()
     if (.not.rst) flag = 131
 
+    rst = test_csr_sparse_lu_pivoting()
+    if (.not.rst) flag = 148
+
     rst = test_operator_gmres()
     if (.not.rst) flag = 132
 
     rst = test_gmres_sparse_adapters()
     if (.not.rst) flag = 133
+
+    rst = test_gmres_large_system()
+    if (.not.rst) flag = 147
 
     rst = test_svd_factorization_type()
     if (.not.rst) flag = 134

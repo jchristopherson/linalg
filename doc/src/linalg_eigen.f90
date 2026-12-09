@@ -18,6 +18,10 @@ module linalg_eigen
     private
     public :: eigen
 
+    integer, parameter :: csr_operator_omp_min_nnz = 10000
+        !! Stored-entry count above which the CSR matvec runs in parallel.
+        !! Matches the threshold used by the sparse GMRES operator.
+
     type, extends(linear_operator) :: csr_operator_adapter
         !! Borrows a CSR matrix for the duration of a synchronous eigen solve.
         class(csr_matrix), pointer :: matrix => null()
@@ -79,14 +83,29 @@ pure function csr_operator_size(this, dim) result(rst)
 end function
 
 subroutine csr_operator_apply(this, x, y)
-    !! Computes Y = A * X using the existing CSR multiplication routine.
+    !! Computes Y = A * X from the borrowed CSR arrays, one row at a time.
     class(csr_operator_adapter), intent(in) :: this
         !! The adapter with an associated read-only matrix target.
     real(real64), intent(in) :: x(:)
         !! Input vector with THIS%SIZE(2) elements; must not overlap Y.
     real(real64), intent(out) :: y(:)
         !! Caller-owned product vector with THIS%SIZE(1) elements.
-    y = matmul(this%matrix, x)
+    integer :: i, p, nnz, nrows
+        !! Loop indices, stored-entry count, and row count.
+
+    nrows = size(this%matrix, 1)
+    nnz = this%matrix%row_indices(nrows+1) - 1
+    ! Rows are independent, so each thread writes a disjoint set of Y entries.
+    ! The threshold avoids thread-team overhead on small matrices.
+    !$omp parallel do default(shared) private(i, p) schedule(static) &
+    !$omp if(nnz >= csr_operator_omp_min_nnz)
+    do i = 1, nrows
+        y(i) = 0.0d0
+        do p = this%matrix%row_indices(i), this%matrix%row_indices(i+1) - 1
+            y(i) = y(i) + this%matrix%values(p) * x(this%matrix%column_indices(p))
+        end do
+    end do
+    !$omp end parallel do
 end subroutine
 
 pure function csr_solver_size(this, dim) result(rst)

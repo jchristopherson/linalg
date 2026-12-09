@@ -122,7 +122,16 @@ target_link_libraries(
     ${ARPACK_LIBRARIES}
     OpenMP::OpenMP_Fortran
 )
-
+if (CMAKE_Fortran_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+    target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:-fopenmp>)
+    target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:-fopenmp>)
+elseif (CMAKE_Fortran_COMPILER_ID MATCHES "Intel|IntelLLVM")
+    target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:-qopenmp>)
+    target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:-qopenmp>)
+elseif (MSVC)
+    target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:/openmp>)
+    target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:/openmp>)
+endif()
 set_target_properties(
     ${PROJECT_NAME}
     PROPERTIES

@@ -355,7 +355,77 @@ contains
             rst = .false.
             print '(A)', "Test Failed: Generalized Eigen Values Test 2"
         end if
+
+        rst = test_eigen_csr_gmres() .and. rst
     end function
+
+! ------------------------------------------------------------------------------
+    function test_eigen_csr_gmres() result(rst)
+        !! Checks the CSR generalized solver accepts independent inner GMRES controls.
+        logical :: rst
+        integer, parameter :: n = 64, count = 3
+        real(real64), parameter :: tolerance = 1.0d-7
+        type(csr_matrix) :: a, b
+        integer :: index
+        integer, allocatable :: rows(:), cols(:)
+        real(real64), allocatable :: diagonal_a(:), diagonal_b(:)
+        real(real64), allocatable :: vals(:), vecs(:,:)
+        complex(real64), allocatable :: cvals(:)
+        real(real64) :: dense_a(n,n), dense_b(n,n), expected(count)
+
+        allocate(rows(n), cols(n), diagonal_a(n), diagonal_b(n))
+        rows = [(index, index = 1, n)]
+        cols = rows
+        diagonal_a = [(real(index, real64), index = 1, n)]
+        diagonal_b = 2.0d0
+        a = create_csr_matrix(n, n, rows, cols, diagonal_a)
+        b = create_csr_matrix(n, n, rows, cols, diagonal_b)
+        dense_a = 0.0d0
+        dense_b = 0.0d0
+        do index = 1, n
+            dense_a(index,index) = diagonal_a(index)
+            dense_b(index,index) = diagonal_b(index)
+        end do
+
+        call eigen(a, b, count, vals, vecs, ncv = 24, maxiter = 300, &
+            tol = 1.0d-10, gmres_im = n, gmres_maxits = 20)
+        rst = assert(size(vals), count)
+        rst = assert(matmul(dense_a, vecs), &
+            matmul(dense_b, vecs) * spread(vals, 1, n), tol = tolerance) .and. rst
+        expected = [real(n-count+1, real64), real(n-1, real64), real(n, real64)] / 2.0d0
+        do index = 1, count
+            rst = minval(abs(vals - expected(index))) < tolerance .and. rst
+        end do
+        call eigen(a, b, 2, cvals, ncv = 24, maxiter = 300, &
+            tol = 1.0d-10, gmres_im = n, gmres_maxits = 20)
+        rst = assert(size(cvals), 2) .and. rst
+        rst = minval(abs(cvals - cmplx(real(n, real64) / 2.0d0, &
+            0.0d0, real64))) < tolerance .and. rst
+        rst = minval(abs(cvals - cmplx(real(n-1, real64) / 2.0d0, &
+            0.0d0, real64))) < tolerance .and. rst
+        if (.not.rst) print '(A)', 'Test Failed: CSR GMRES Controls in Generalized Eigenproblem'
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine run_eigen_csr_gmres_error_case(case_name)
+        !! Exercises inner GMRES control validation and budget exhaustion.
+        character(len = *), intent(in) :: case_name
+        type(csr_matrix) :: a, b
+        real(real64), allocatable :: vals(:)
+        integer, parameter :: n = 8
+        integer :: i
+
+        a = diag_to_csr([(real(i, real64), i = 1, n)])
+        b = diag_to_csr([(2.0d0, i = 1, n)])
+        select case (case_name)
+        case ('csr_eigen_bad_restart')
+            call eigen(a, b, 2, vals, gmres_im = n + 1)
+        case ('csr_eigen_bad_budget')
+            call eigen(a, b, 2, vals, gmres_maxits = 0)
+        case ('csr_eigen_budget_exhausted')
+            call eigen(a, b, 2, vals, gmres_maxits = 1)
+        end select
+    end subroutine
 
 ! ------------------------------------------------------------------------------
 end module

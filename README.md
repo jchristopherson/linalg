@@ -129,6 +129,10 @@ call sort(vals, modeShapes)
 natFreq = sqrt(real(vals)) / (2.0d0 * pi)
 ```
 
+For generalized sparse eigenproblems, `gmres_im` and `gmres_maxits`
+configure the inner GMRES solves. Their defaults and meanings match the CSR
+solver options described below; `maxiter` instead limits ARPACK iterations.
+
 ## Sparse Matrix Example
 The following example solves a sparse system of equations.  In the full example the solution is compared to the solution of the same system of equations but in dense format.
 
@@ -140,6 +144,15 @@ sparse_solver = sparse_lu_factorization(sparse)
 call sparse_solver%factor()
 x = sparse_solver%solve(b)
 ```
+
+`sparse_lu_factorization(sparse, im=40, maxits=500)` configures GMRES.
+The same options are available on `pgmres_solve` and `pgmres_solver`.
+`im` is the restart length, from 1 through the matrix order N, default
+`min(N,50)`. Larger values require O(N*im + im**2) workspace. `maxits` is
+the positive budget for backend matrix-vector products, default 100: it
+includes restart residual products, but not preconditioner applications or
+the final wrapper residual check. It is not a count of Krylov steps.
+
 ## Matrix-Free Iterative Solves
 `gmres_solve` runs a native restarted GMRES with right preconditioning. It accepts
 any real `linear_operator` implementing read-only `size(this, dim)` and

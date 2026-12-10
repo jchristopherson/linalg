@@ -245,6 +245,7 @@ contains
         real(real64) :: matrix(order,order), expected(order,3), rhs(order,3)
         real(real64) :: in_place(order,3), vector(order), prepared(order)
         real(real64) :: limited_rhs(order,2), limited_copy(order,2)
+        real(real64) :: large_rhs(64)
         real(real64), allocatable :: solution(:), solutions(:,:)
         type(csr_matrix) :: csr, malformed
         type(msr_matrix) :: factors
@@ -388,6 +389,14 @@ contains
         rst = assert(solution, [3.0d0], tol = 1.0d-12) .and. rst
         call scalar%get_factored_form(factors, upper_rows, flag)
         rst = flag == LA_NO_ERROR .and. size(factors%values) == 2 .and. rst
+        large_rhs = 2.0d0
+        fac = sparse_lu_factorization(diag_to_csr(large_rhs), im = 64)
+        solution = fac%solve(large_rhs, flag)
+        rst = flag == LA_NO_ERROR .and. rst
+        rst = assert(solution, 0.5d0 * large_rhs, tol = 1.0d-12) .and. rst
+        call fac%update(diag_to_csr(large_rhs), im = 65)
+        call fac%factor(flag)
+        rst = flag == LA_INVALID_INPUT_ERROR .and. rst
         if (.not.rst) print '(A)', 'Test Failed: Sparse LU Factorization Type'
     end function
 

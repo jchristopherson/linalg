@@ -869,9 +869,11 @@ function test_csr_solver_validation() result(rst)
         ieee_positive_inf, ieee_is_nan
     logical :: rst
         !! True if every solution, residual, storage check, and status is correct.
-    type(csr_matrix) :: csr, invalid_csr, scalar, uninitialized_csr
-    type(msr_matrix) :: factors, invalid_factors, uninitialized_factors
+    type(csr_matrix) :: csr, invalid_csr, scalar, uninitialized_csr, large_csr
+    type(msr_matrix) :: factors, invalid_factors, uninitialized_factors, large_factors
     integer :: upper_rows(3), invalid_rows(3), scalar_rows(1), flag
+    integer, allocatable :: large_rows(:)
+    real(real64), allocatable :: large_rhs(:)
     real(real64) :: rhs(3), saved_rhs(3), nonfinite_rhs(3), nan, infinity
     real(real64), allocatable :: solution(:), function_solution(:)
 
@@ -913,6 +915,44 @@ function test_csr_solver_validation() result(rst)
     call pgmres_solve(scalar, invalid_factors, scalar_rows, [6.0d0], solution, flag = flag)
     rst = flag == LA_NO_ERROR .and. rst
     rst = assert(solution, [3.0d0], tol = 1.0d-12) .and. rst
+    call pgmres_solve(scalar, invalid_factors, scalar_rows, [6.0d0], solution, &
+        maxits = 1, flag = flag)
+    rst = flag == LA_CONVERGENCE_ERROR .and. rst
+    call pgmres_solve(scalar, invalid_factors, scalar_rows, [6.0d0], solution, &
+        maxits = 2, flag = flag)
+    rst = flag == LA_NO_ERROR .and. rst
+    rst = assert(solution, [3.0d0], tol = 1.0d-12) .and. rst
+
+    allocate(large_rhs(64), large_rows(64))
+    large_rhs = 2.0d0
+    large_csr = diag_to_csr(large_rhs)
+    call lu_factor(large_csr, large_factors, large_rows, flag = flag)
+    rst = flag == LA_NO_ERROR .and. rst
+    call pgmres_solve(large_csr, large_factors, large_rows, large_rhs, solution, &
+        im = 64, flag = flag)
+    rst = flag == LA_NO_ERROR .and. rst
+    rst = assert(solution, 0.5d0 * large_rhs, tol = 1.0d-12) .and. rst
+    function_solution = pgmres_solver(large_csr, large_factors, large_rows, &
+        large_rhs, im = 64)
+    rst = assert(function_solution, solution, tol = 1.0d-12) .and. rst
+    call pgmres_solve(large_csr, large_factors, large_rows, large_rhs, solution, &
+        im = 65, flag = flag)
+    rst = flag == LA_INVALID_INPUT_ERROR .and. .not.allocated(solution) .and. rst
+    deallocate(large_rhs, large_rows)
+    allocate(large_rhs(46341), large_rows(46341))
+    large_rhs = 1.0d0
+    large_csr = diag_to_csr(large_rhs)
+    large_factors%m = 46341
+    large_factors%n = 46341
+    large_factors%nnz = 0
+    deallocate(large_factors%values, large_factors%indices)
+    allocate(large_factors%values(46342), large_factors%indices(46342))
+    large_factors%values = 1.0d0
+    large_factors%indices = 46343
+    large_rows = 46343
+    call pgmres_solve(large_csr, large_factors, large_rows, large_rhs, solution, &
+        im = 46341, flag = flag)
+    rst = flag == LA_OUT_OF_MEMORY_ERROR .and. .not.allocated(solution) .and. rst
 
     invalid_csr = csr
     invalid_csr%values = 0.0d0

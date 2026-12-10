@@ -1186,12 +1186,12 @@ function csr_pgmres_solver(a, lu, ju, b, im, tol, maxits, iout) result(x)
     real(real64), intent(in) :: b(:)
         !! N-element right-hand side, not modified.
     integer, intent(in), optional :: im
-        !! Restart length in [1, MIN(N, 50)]; default MIN(N, 50).
+        !! Restart length in [1, N]; default MIN(N, 50).
     real(real64), intent(in), optional :: tol
         !! Finite relative residual tolerance at least EPSILON; default
         !! SQRT(EPSILON). Success requires NORM2(B-A*X) <= TOL*NORM2(B).
     integer, intent(in), optional :: maxits
-        !! Positive iteration budget, checked at restart boundaries; default 100.
+        !! Positive budget for backend operator products; default 100.
     integer, intent(in), optional :: iout
         !! Output unit for iteration logs; nonpositive suppresses logs, default 0.
     real(real64), allocatable :: x(:)
@@ -1213,11 +1213,11 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     real(real64), intent(in), dimension(:) :: b
         !! N-element right-hand side, not modified. A zero vector yields zero.
     integer, intent(in), optional :: im
-        !! Restart length in [1, MIN(N, 50)]; default MIN(N, 50). The limit is
-        !! kept for API compatibility with earlier releases.
+        !! Restart length in [1, N]; default MIN(N, 50).
     integer, intent(in), optional :: maxits
-        !! Positive budget for operator products, default 100. The budget is
-        !! checked by the native GMRES core at restart boundaries.
+        !! Positive budget for backend operator products, default 100. Includes
+        !! restart residual products, but not the final wrapper residual check
+        !! or preconditioner applications. Not a Krylov-step count.
     integer, intent(in), optional :: iout
         !! Accepted for API compatibility; the native solver prints nothing.
     real(real64), intent(in), optional :: tol
@@ -1228,6 +1228,8 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
         !! true-residual check fails. Invalid dimensions return
         !! LA_MATRIX_DIMENSION_ERROR or LA_MATRIX_NOT_SQUARE_ERROR; invalid
         !! controls or nonfinite CSR values/B return LA_INVALID_INPUT_ERROR.
+        !! Krylov workspace overflow or allocation failure returns
+        !! LA_OUT_OF_MEMORY_ERROR.
         !! Missing storage returns LA_NOT_INITIALIZED_ERROR; malformed CSR or
         !! MSR pointers/columns return LA_MATRIX_FORMAT_ERROR; singular or
         !! nonfinite factors return LA_SINGULAR_MATRIX_ERROR. If omitted,
@@ -1238,7 +1240,7 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
         !! unchanged; this does not assert reentrancy of external routines.
 
     ! Local Variables
-    integer :: n, ierr, mit, krylov, matvecs, pre_applies, backend, gstatus
+    integer :: n, ierr, mit, krylov, matvecs, pre_applies, backend, gstatus, alloc_status
     real(real64) :: eps
     real(real64), allocatable, dimension(:) :: bc
     type(csr_gmres_operator) :: amat
@@ -1273,7 +1275,7 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     else if (n < 1 .or. .not.ieee_is_finite(eps)) then
         ierr = LA_INVALID_INPUT_ERROR
     else if (eps < epsilon(eps) .or. mit < 1 .or. &
-        krylov < 1 .or. krylov > min(n, 50)) then
+        krylov < 1 .or. krylov > n) then
         ierr = LA_INVALID_INPUT_ERROR
     else if (.not.all(ieee_is_finite(b))) then
         ierr = LA_INVALID_INPUT_ERROR
@@ -1289,7 +1291,14 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     end if
 
     ! Memory Allocation
-    allocate(x(n), source = 0.0d0)
+    allocate(x(n), source = 0.0d0, stat = alloc_status)
+    if (alloc_status /= 0) then
+        if (present(flag)) then
+            flag = LA_OUT_OF_MEMORY_ERROR
+            return
+        end if
+        error stop LA_OUT_OF_MEMORY_ERROR
+    end if
     if (all(b == 0.0d0)) return
 
     ! Process: the native GMRES core applies the operator and ILUT through
@@ -1304,6 +1313,14 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     pre_applies = 0
     call gmres_restarted(amat, b, x, eps * norm2(b), krylov, mit, .false., &
         pre, matvecs, pre_applies, backend, gstatus)
+    if (gstatus == LA_OUT_OF_MEMORY_ERROR) then
+        deallocate(x)
+        if (present(flag)) then
+            flag = gstatus
+            return
+        end if
+        error stop LA_OUT_OF_MEMORY_ERROR
+    end if
     bc = b - matmul(a, x)
     if (gstatus /= LA_NO_ERROR .or. &
         .not.all(ieee_is_finite(x)) .or. .not.all(ieee_is_finite(bc)) .or. &

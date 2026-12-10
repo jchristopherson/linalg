@@ -42,6 +42,10 @@ module linalg_eigen
             !! Incomplete LU factors of MATRIX.
         integer, allocatable :: ju(:)
             !! Row pointers used by the incomplete LU triangular solves.
+        integer :: gmres_im
+            !! Restart length for the inner GMRES solves.
+        integer :: gmres_maxits
+            !! Backend operator-product budget for the inner GMRES solves.
     contains
         procedure :: size => csr_solver_size
             !! Queries the dimensions of the coefficient matrix.
@@ -127,10 +131,11 @@ subroutine csr_solver_solve(this, rhs, x)
         !! Right-hand side with THIS%SIZE(1) elements; must not overlap X.
     real(real64), intent(out) :: x(:)
         !! Caller-owned solution vector with THIS%SIZE(2) elements.
-    x = pgmres_solver(this%matrix, this%lu, this%ju, rhs)
+    x = pgmres_solver(this%matrix, this%lu, this%ju, rhs, &
+        im = this%gmres_im, maxits = this%gmres_maxits)
 end subroutine
 
-subroutine prepare_csr_solver(a, b, solver, sigma)
+subroutine prepare_csr_solver(a, b, solver, sigma, gmres_im, gmres_maxits)
     !! Prepares the inner system for a generalized CSR eigenvalue problem.
     !! Reports incompatible dimensions or singular factors with ERROR STOP.
     class(csr_matrix), intent(in) :: a
@@ -141,6 +146,8 @@ subroutine prepare_csr_solver(a, b, solver, sigma)
         !! Prepared coefficient matrix and its incomplete LU factorization.
     real(real64), intent(in), optional :: sigma
         !! If present, prepare A - SIGMA * B; otherwise prepare B.
+    integer, intent(in), optional :: gmres_im, gmres_maxits
+        !! Inner GMRES restart length and backend operator-product budget.
     integer :: n
 
     n = size(a, 1)
@@ -151,13 +158,19 @@ subroutine prepare_csr_solver(a, b, solver, sigma)
     else
         solver%matrix = b
     end if
+    solver%gmres_im = min(n, 50)
+    if (present(gmres_im)) solver%gmres_im = gmres_im
+    solver%gmres_maxits = 100
+    if (present(gmres_maxits)) solver%gmres_maxits = gmres_maxits
+    if (solver%gmres_im < 1 .or. solver%gmres_im > n .or. &
+        solver%gmres_maxits < 1) error stop LA_INVALID_INPUT_ERROR
     allocate(solver%ju(n))
     call lu_factor(solver%matrix, solver%lu, solver%ju)
     if (any(ieee_is_nan(solver%lu%values))) error stop LA_SINGULAR_MATRIX_ERROR
 end subroutine
 
 subroutine eigen_sparse_gen_symm(a, b, k, vals, vecs, sigma, which, ncv, &
-    maxiter, tol)
+    maxiter, tol, gmres_im, gmres_maxits)
     !! Computes selected generalized eigenpairs of symmetric CSR matrices.
     class(csr_matrix), intent(in), target :: a
         !! The N-by-N symmetric matrix A; borrowed only during this call.
@@ -178,22 +191,27 @@ subroutine eigen_sparse_gen_symm(a, b, k, vals, vecs, sigma, which, ncv, &
     integer, intent(in), optional :: ncv
         !! Basis size: K < NCV <= N; default MIN(N, MAX(2*K+1, 20)).
     integer, intent(in), optional :: maxiter
-        !! Positive iteration limit; default 300.
+        !! Positive ARPACK iteration limit; default 300.
     real(real64), intent(in), optional :: tol
         !! Convergence tolerance; nonpositive values use machine precision.
         !! Default zero.
+    integer, intent(in), optional :: gmres_im
+        !! Inner GMRES restart length in [1, N]; default MIN(N, 50).
+    integer, intent(in), optional :: gmres_maxits
+        !! Positive budget for inner GMRES backend operator products per solve;
+        !! default 100. Separate from MAXITER; not a Krylov-step count.
     type(csr_operator_adapter) :: aop, bop
     type(csr_solver_adapter) :: solver
 
     aop%matrix => a
     bop%matrix => b
-    call prepare_csr_solver(a, b, solver, sigma)
+    call prepare_csr_solver(a, b, solver, sigma, gmres_im, gmres_maxits)
     call eigen_operator_gen_symm(aop, bop, solver, k, vals, vecs, sigma, &
         which, ncv, maxiter, tol)
 end subroutine
 
 subroutine eigen_sparse_gen_asymm(a, b, k, vals, vecs, sigma, which, ncv, &
-    maxiter, tol)
+    maxiter, tol, gmres_im, gmres_maxits)
     !! Computes selected generalized eigenpairs of nonsymmetric CSR matrices.
     class(csr_matrix), intent(in), target :: a
         !! The N-by-N real matrix A; borrowed only during this call.
@@ -216,16 +234,21 @@ subroutine eigen_sparse_gen_asymm(a, b, k, vals, vecs, sigma, which, ncv, &
     integer, intent(in), optional :: ncv
         !! Basis size: K+2 <= NCV <= N; default MIN(N, MAX(2*K+1, 20)).
     integer, intent(in), optional :: maxiter
-        !! Positive iteration limit; default 300.
+        !! Positive ARPACK iteration limit; default 300.
     real(real64), intent(in), optional :: tol
         !! Convergence tolerance; nonpositive values use machine precision.
         !! Default zero.
+    integer, intent(in), optional :: gmres_im
+        !! Inner GMRES restart length in [1, N]; default MIN(N, 50).
+    integer, intent(in), optional :: gmres_maxits
+        !! Positive budget for inner GMRES backend operator products per solve;
+        !! default 100. Separate from MAXITER; not a Krylov-step count.
     type(csr_operator_adapter) :: aop, bop
     type(csr_solver_adapter) :: solver
 
     aop%matrix => a
     bop%matrix => b
-    call prepare_csr_solver(a, b, solver, sigma)
+    call prepare_csr_solver(a, b, solver, sigma, gmres_im, gmres_maxits)
     call eigen_operator_gen_asymm(aop, bop, solver, k, vals, vecs, sigma, &
         which, ncv, maxiter, tol)
 end subroutine

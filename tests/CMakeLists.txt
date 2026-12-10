@@ -58,6 +58,9 @@ foreach(validation_case IN ITEMS
     operator_gmres_bad_restart
     csr_operator_bad_storage
     ilu_operator_bad_pointer
+    csr_eigen_bad_restart
+    csr_eigen_bad_budget
+    csr_eigen_budget_exhausted
 )
     add_test(
         NAME ${validation_case}

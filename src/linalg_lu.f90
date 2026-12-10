@@ -79,9 +79,9 @@ module linalg_lu
         real(real64), private :: tolerance = sqrt(epsilon(0.0d0))
             !! Required relative true-residual tolerance for every RHS.
         integer, private :: max_iterations = 100
-            !! GMRES iteration budget, checked at restart boundaries.
+            !! Budget for backend operator products.
         integer, private :: restart = 50
-            !! GMRES restart length, bounded by the matrix order and 50.
+            !! GMRES restart length, bounded by the matrix order.
     contains
         procedure, public :: is_factored => sluf_is_factored
             !! Queries whether the cached ILUT preconditioner is ready.
@@ -150,10 +150,11 @@ function sluf_init(a, droptol, tol, maxits, im) result(rst)
         !! Finite relative true-residual tolerance, at least EPSILON;
         !! default SQRT(EPSILON). Independent of DROPTOL.
     integer, intent(in), optional :: maxits
-        !! Positive GMRES iteration budget, default 100. Checked at restart
-        !! boundaries, so up to IM-1 additional iterations may be performed.
+        !! Positive budget for backend operator products, default 100.
+        !! Includes restart residual products, but not the final residual check
+        !! or preconditioner applications. Not a Krylov-step count.
     integer, intent(in), optional :: im
-        !! Restart length in [1, MIN(N, 50)]; default MIN(N, 50).
+        !! Restart length in [1, N]; default MIN(N, 50).
     type(sparse_lu_factorization) :: rst
         !! New unfactored solver owning its own copy of A and the controls.
 
@@ -173,9 +174,9 @@ subroutine sluf_update(this, a, droptol, tol, maxits, im)
         !! Finite relative residual tolerance at least EPSILON;
         !! default SQRT(EPSILON). Applies to the original system, not its factors.
     integer, intent(in), optional :: maxits
-        !! Positive GMRES budget checked at restart boundaries; default 100.
+        !! Positive budget for backend operator products; default 100.
     integer, intent(in), optional :: im
-        !! Restart length in [1, MIN(N, 50)]; default MIN(N, 50).
+        !! Restart length in [1, N]; default MIN(N, 50).
 
     this%a = a
     this%lu = msr_matrix()
@@ -248,7 +249,7 @@ subroutine sluf_factor(this, flag)
             info = LA_INVALID_INPUT_ERROR
         else if (this%tolerance < epsilon(0.0d0) .or. &
             this%max_iterations < 1 .or. this%restart < 1 .or. &
-            this%restart > min(this%size(1), 50)) then
+            this%restart > this%size(1)) then
             info = LA_INVALID_INPUT_ERROR
         else
             if (allocated(this%ju)) deallocate(this%ju)
@@ -301,8 +302,9 @@ subroutine sluf_solve_prepared(this, b, x, flag)
         !! LA_NO_ERROR if NORM2(B-A*X) <= TOL*NORM2(B);
         !! LA_INVALID_OPERATION_ERROR if not factored;
         !! LA_MATRIX_DIMENSION_ERROR for incorrect vector lengths;
-        !! LA_INVALID_INPUT_ERROR for nonfinite B; or LA_CONVERGENCE_ERROR
-        !! on iteration/residual failure. Omit to use ERROR STOP.
+        !! LA_INVALID_INPUT_ERROR for nonfinite B; LA_OUT_OF_MEMORY_ERROR for
+        !! Krylov workspace overflow or allocation failure; or
+        !! LA_CONVERGENCE_ERROR on iteration/residual failure. Omit to use ERROR STOP.
     real(real64), allocatable :: solution(:)
     integer :: info
 
@@ -365,8 +367,9 @@ subroutine sluf_solve_single_rhs_in_place(this, b, flag)
         !! LA_NO_ERROR on success; LA_NOT_INITIALIZED_ERROR,
         !! LA_MATRIX_NOT_SQUARE_ERROR, LA_MATRIX_DIMENSION_ERROR,
         !! LA_MATRIX_FORMAT_ERROR, LA_INVALID_INPUT_ERROR,
-        !! LA_SINGULAR_MATRIX_ERROR, LA_INVALID_OPERATION_ERROR, or
-        !! LA_CONVERGENCE_ERROR otherwise. Omit to use ERROR STOP.
+        !! LA_SINGULAR_MATRIX_ERROR, LA_INVALID_OPERATION_ERROR,
+        !! LA_OUT_OF_MEMORY_ERROR, or LA_CONVERGENCE_ERROR otherwise.
+        !! Omit to use ERROR STOP.
     real(real64), allocatable :: solution(:)
     integer :: info
 

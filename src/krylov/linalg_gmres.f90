@@ -2,7 +2,7 @@ module linalg_gmres
     !! Native restarted GMRES with right preconditioning. All Krylov state is
     !! call-local, so independent solves do not share mutable data. The solver
     !! applies only the operators it is given and never forms the matrix.
-    use iso_fortran_env, only : real64
+    use iso_fortran_env, only : int32, int64, real64
     use ieee_arithmetic, only : ieee_is_finite
     use linalg_errors
     use linalg_linear_operators, only : linear_operator
@@ -48,9 +48,11 @@ subroutine gmres_restarted(a, b, x, target, restart, budget, guess, pre, &
     integer, intent(out) :: status
         !! LA_NO_ERROR on convergence; LA_CONVERGENCE_ERROR for budget,
         !! breakdown, or stagnation; LA_INVALID_OPERATION_ERROR for nonfinite
-        !! callback output; LA_OUT_OF_MEMORY_ERROR for allocation failure.
+        !! callback output; LA_OUT_OF_MEMORY_ERROR for workspace overflow or
+        !! allocation failure.
 
     integer :: n, i, j, m, k, ierr
+    integer(int64) :: basis, index_limit
     logical :: lucky, stalled
     real(real64) :: rnorm, prev_norm, temp
     real(real64), allocatable :: v(:,:), z(:,:), h(:,:), cs(:), sn(:)
@@ -59,6 +61,14 @@ subroutine gmres_restarted(a, b, x, target, restart, budget, guess, pre, &
     status = LA_NO_ERROR
     backend_status = 0
     n = size(b)
+    basis = int(restart, int64)
+    index_limit = int(huge(0_int32), int64)
+    if (basis + 1 > index_limit .or. &
+        int(n, int64) * (basis + 1) > index_limit .or. &
+        basis * (basis + 1) > index_limit) then
+        status = LA_OUT_OF_MEMORY_ERROR
+        return
+    end if
     allocate(v(n, restart+1), z(n, restart), h(restart+1, restart), &
         cs(restart), sn(restart), g(restart+1), r(n), w(n), y(restart), &
         stat = ierr)

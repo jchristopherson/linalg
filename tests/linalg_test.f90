@@ -42,6 +42,9 @@ program main
             rst = test_rz_square()
         case ("sort_index_edges")
             rst = test_sort_index_edges()
+        case ("csr_eigen_bad_restart", "csr_eigen_bad_budget", "csr_eigen_budget_exhausted")
+            call run_eigen_csr_gmres_error_case(trim(validation_case))
+            stop 0
         case default
             call run_csr_solver_error_case(trim(validation_case))
             stop 0

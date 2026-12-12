@@ -126,7 +126,14 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y libopenblas-dev liblapack-dev libarpack2-dev
+          sudo apt-get install -y libblas-dev liblapack-dev libarpack2-dev
+          # OpenBLAS 0.3.32's bundled LAPACK produces incorrect complex eigenvectors.
+          for lib in blas lapack; do
+            for suffix in so so.3; do
+              sudo update-alternatives --set "lib${lib}.${suffix}-x86_64-linux-gnu" \
+                "/usr/lib/x86_64-linux-gnu/${lib}/lib${lib}.${suffix}"
+            done
+          done
 
       - name: Install fpm
         uses: fortran-lang/setup-fpm@v5

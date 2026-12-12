@@ -133,6 +133,18 @@ For generalized sparse eigenproblems, `gmres_im` and `gmres_maxits`
 configure the inner GMRES solves. Their defaults and meanings match the CSR
 solver options described below; `maxiter` instead limits ARPACK iterations.
 
+`eigen_symmetric_checked` is a separate shifted, real symmetric generalized
+operator interface that returns a linalg flag, the ARPACK status, and the
+status reported by a caller-provided `checked_linear_solver`. The solver must
+accurately solve the nonsingular system `(A - sigma*B)x = rhs`; `A` itself is
+used for dimension checks, not applied during the iteration. Eigenvalues
+nearest the real shift are returned. The caller must supply symmetric
+operators and a positive semidefinite `B`; these properties are not checked.
+Outputs are unallocated on failure. A singular `B` can require a smaller `ncv`
+than the default because the Lanczos basis must fit its effective rank.
+Operator callbacks cannot return a status, although nonfinite products are
+detected.
+
 ## Sparse Matrix Example
 The following example solves a sparse system of equations.  In the full example the solution is compared to the solution of the same system of equations but in dense format.
 

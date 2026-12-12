@@ -7,6 +7,7 @@ module linalg_linear_operators
     private
     public :: linear_operator
     public :: linear_solver
+    public :: checked_linear_solver
 
     type, abstract :: linear_operator
         !! Defines a real-valued, possibly rectangular matrix-free operator.
@@ -31,7 +32,39 @@ module linalg_linear_operators
             !! Solves the prepared system without modifying the solver.
     end type
 
+    type, abstract :: checked_linear_solver
+        !! Prepared linear solver with an explicit per-solve status.
+    contains
+        procedure(checked_solver_size_query), deferred :: size
+            !! Query the coefficient matrix dimensions.
+        procedure(checked_solve_linear_system), deferred :: solve
+            !! Solve and return a nonzero status on failure.
+    end type
+
     abstract interface
+        pure function checked_solver_size_query(this, dim) result(rst)
+            !! Query one prepared system dimension.
+            import checked_linear_solver
+            class(checked_linear_solver), intent(in) :: this
+                !! Prepared solver.
+            integer, intent(in) :: dim
+                !! Dimension, one or two.
+            integer :: rst
+        end function
+
+        subroutine checked_solve_linear_system(this, rhs, x, status)
+            !! Solve a prepared system and report the solve status.
+            import checked_linear_solver, real64
+            class(checked_linear_solver), intent(in) :: this
+                !! Prepared solver.
+            real(real64), intent(in) :: rhs(:)
+                !! Right-hand side.
+            real(real64), intent(out) :: x(:)
+                !! Solution when status is zero.
+            integer, intent(out) :: status
+                !! Zero on success; nonzero on failure.
+        end subroutine
+
         pure function linear_operator_size_query(this, dim) result(rst)
             !! Queries the number of rows or columns of the operator.
             import linear_operator

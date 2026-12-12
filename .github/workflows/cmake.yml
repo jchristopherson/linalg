@@ -35,11 +35,11 @@ jobs:
             shared: true
           - os: ubuntu-latest
             compiler: intel
-            version: '2023.2'
+            version: '2026.0'
             shared: false
           - os: ubuntu-latest
             compiler: intel
-            version: '2023.2'
+            version: '2026.0'
             shared: true
           - os: macos-latest
             compiler: gcc
@@ -51,27 +51,46 @@ jobs:
             shared: true
           - os: windows-latest
             compiler: gcc
-            version: '15'
+            version: '14'
             shared: false
           - os: windows-latest
             compiler: gcc
-            version: '15'
+            version: '14'
             shared: true
 
     steps:
       - uses: actions/checkout@v4
 
       - uses: fortran-lang/setup-fortran@v1
+        if: runner.os != 'Windows'
         id: setup-fortran
         with:
           compiler: ${{ matrix.compiler }}
           version: ${{ matrix.version }}
-      
+
+      - name: Set up UCRT64 toolchain and OpenBLAS (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc-fortran
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-openblas
+
+      - name: Add UCRT64 toolchain to PATH (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Content $env:GITHUB_PATH "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin"
+
       - name: Show Fortran compiler version
         run: ${{ env.FC }} --version
         env:
-          FC: ${{ steps.setup-fortran.outputs.fc }}
-          CC: ${{ steps.setup-fortran.outputs.cc }}
+          FC: ${{ runner.os == 'Windows' && 'gfortran' || steps.setup-fortran.outputs.fc }}
+          CC: ${{ runner.os == 'Windows' && 'gcc' || steps.setup-fortran.outputs.cc }}
 
       - name: Install BLAS/LAPACK dependencies
         shell: bash
@@ -82,10 +101,6 @@ jobs:
           elif [ "${{ runner.os }}" = "macOS" ]; then
             brew update
             brew install openblas
-          elif [ "${{ runner.os }}" = "Windows" ]; then
-            C:/msys64/usr/bin/pacman.exe -S --noconfirm mingw-w64-x86_64-blas mingw-w64-x86_64-lapack
-            echo "MSYS2_MINGW_BIN=/c/msys64/mingw64/bin" >> "$GITHUB_ENV"
-            echo "LIBRARY_PATH=C:/msys64/mingw64/lib" >> "$GITHUB_ENV"
           fi
 
       - name: Configure CMake
@@ -101,12 +116,14 @@ jobs:
             -DBUILD_SHARED_LIBS=${{ matrix.shared && 'TRUE' || 'FALSE' }}
           )
           if [ "${{ runner.os }}" = "Windows" ]; then
-            CMAKE_OPTIONS+=( -G "MinGW Makefiles" )
+            MSYS2_PREFIX="${MSYS2_LOCATION//\\//}/ucrt64"
+            CMAKE_OPTIONS+=( -G "MinGW Makefiles" -DBLA_VENDOR=OpenBLAS "-DCMAKE_PREFIX_PATH=$MSYS2_PREFIX" )
           fi
           cmake "${CMAKE_OPTIONS[@]}"
         env:
-          FC: ${{ steps.setup-fortran.outputs.fc }}
-          CC: ${{ steps.setup-fortran.outputs.cc }}
+          FC: ${{ runner.os == 'Windows' && 'gfortran' || steps.setup-fortran.outputs.fc }}
+          CC: ${{ runner.os == 'Windows' && 'gcc' || steps.setup-fortran.outputs.cc }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
 
       - name: Build with CMake
         run: cmake --build build --config ${{ env.BUILD_TYPE }}
@@ -115,10 +132,7 @@ jobs:
         shell: bash
         working-directory: build
         run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            export PATH="$PATH:${MSYS2_MINGW_BIN}"
-          fi
-          ctest --output-on-failure -C ${{ env.BUILD_TYPE }}
+          ctest --verbose --output-on-failure -C ${{ env.BUILD_TYPE }}
 
       - name: Install with CMake
         run: cmake --install build --prefix ${{ github.workspace }}/install --config ${{ env.BUILD_TYPE }}
@@ -129,7 +143,7 @@ jobs:
           mkdir -p consumer
           cat > consumer/CMakeLists.txt <<'EOF'
           cmake_minimum_required(VERSION 3.24)
-          project(linalg_consumer LANGUAGES Fortran C)
+          project(linalg_consumer LANGUAGES Fortran)
 
           find_package(linalg CONFIG REQUIRED)
 
@@ -152,7 +166,9 @@ jobs:
           )
           if [ "${{ runner.os }}" = "Windows" ]; then
             INSTALL_PREFIX="${GITHUB_WORKSPACE//\\//}/install"
-            CMAKE_OPTIONS+=( -G "MinGW Makefiles" )
+            MSYS2_PREFIX="${MSYS2_LOCATION//\\//}/ucrt64"
+            INSTALL_PREFIX="$INSTALL_PREFIX;$MSYS2_PREFIX"
+            CMAKE_OPTIONS+=( -G "MinGW Makefiles" -DBLA_VENDOR=OpenBLAS )
           else
             INSTALL_PREFIX="${{ github.workspace }}/install"
           fi
@@ -160,5 +176,6 @@ jobs:
           cmake "${CMAKE_OPTIONS[@]}"
           cmake --build consumer/build
         env:
-          FC: ${{ steps.setup-fortran.outputs.fc }}
-          CC: ${{ steps.setup-fortran.outputs.cc }}
+          FC: ${{ runner.os == 'Windows' && 'gfortran' || steps.setup-fortran.outputs.fc }}
+          CC: ${{ runner.os == 'Windows' && 'gcc' || steps.setup-fortran.outputs.cc }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}

@@ -46,6 +46,18 @@ add_test(
     WORKING_DIRECTORY ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
     COMMAND $<TARGET_FILE:linalg_test>
 )
+add_executable(test_checked_eigen test_checked_eigen.f90)
+target_link_libraries(test_checked_eigen PRIVATE linalg)
+add_test(NAME checked_eigen COMMAND test_checked_eigen)
+if (${BUILD_SHARED_LIBS} AND WIN32)
+    add_custom_command(
+        TARGET test_checked_eigen POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+        $<TARGET_RUNTIME_DLLS:test_checked_eigen>
+        $<TARGET_FILE_DIR:test_checked_eigen>
+        COMMAND_EXPAND_LISTS
+    )
+endif()
 
 # Pure function APIs report invalid input with ERROR STOP in isolated processes.
 foreach(validation_case IN ITEMS

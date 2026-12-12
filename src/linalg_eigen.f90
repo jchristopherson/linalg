@@ -6,17 +6,18 @@ module linalg_eigen
     !! and real matrix-free operators. ARPACK workspaces are local to each
     !! call, but concurrent solves additionally require a reentrant ARPACK
     !! implementation; read-only callbacks alone do not ensure reentrancy.
-    use iso_fortran_env, only : real64
+    use iso_fortran_env, only : real64, int64
     use lapack
     use arpack
     use linalg_errors
     use linalg_sparse
-    use linalg_linear_operators, only : linear_operator, linear_solver
+    use linalg_linear_operators, only : linear_operator, linear_solver, &
+        checked_linear_solver
     use linalg_lu, only : lu_factor
-    use ieee_arithmetic, only : ieee_is_nan
+    use ieee_arithmetic, only : ieee_is_nan, ieee_is_finite
     implicit none
     private
-    public :: eigen
+    public :: eigen, eigen_symmetric_checked
 
     integer, parameter :: csr_operator_omp_min_nnz = 10000
         !! Stored-entry count above which the CSR matvec runs in parallel.
@@ -75,6 +76,148 @@ module linalg_eigen
         module procedure :: eigen_operator_gen_asymm
     end interface
 contains
+! ------------------------------------------------------------------------------
+subroutine eigen_symmetric_checked(a, b, solver, k, sigma, vals, vecs, flag, &
+    arpack_status, inner_status, ncv, maxiter, tol)
+    !! Solve a shifted symmetric generalized eigenproblem with recoverable errors.
+    !! B may be positive semidefinite; A-sigma*B must be nonsingular.
+    !! The solver must accurately solve the shifted system; A is used only
+    !! for dimension checks. The caller must ensure consistent operators.
+    !! With singular B, the Lanczos basis must fit its effective rank;
+    !! the default NCV may therefore need to be reduced.
+    class(linear_operator), intent(in) :: a
+        !! Symmetric stiffness operator.
+    class(linear_operator), intent(in) :: b
+        !! Symmetric positive semidefinite mass operator.
+    class(checked_linear_solver), intent(in) :: solver
+        !! Prepared solver for A-sigma*B.
+    integer, intent(in) :: k
+        !! Number of eigenpairs, strictly smaller than the system order.
+    real(real64), intent(in) :: sigma
+        !! Real shift, not an eigenvalue of the pencil.
+    real(real64), allocatable, intent(out) :: vals(:)
+        !! Eigenvalues on success, unallocated on failure.
+    real(real64), allocatable, intent(out) :: vecs(:,:)
+        !! Corresponding eigenvectors on success, unallocated on failure.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR on success, otherwise a linalg error code.
+    integer, intent(out) :: arpack_status
+        !! Raw ARPACK status when available, otherwise zero.
+    integer, intent(out) :: inner_status
+        !! Nonzero status from the prepared solver, otherwise zero.
+    integer, optional, intent(in) :: ncv
+        !! Lanczos basis size, greater than K and at most N.
+    integer, optional, intent(in) :: maxiter
+        !! Maximum number of Arnoldi update iterations.
+    real(real64), optional, intent(in) :: tol
+        !! Nonnegative ARPACK convergence tolerance.
+    integer :: n, nc, ni, lworkl, ido, info, nev, stat, i1, i2, i3, nconv
+    integer :: iparam(11), ipntr(11)
+    real(real64) :: tolerance
+    real(real64), allocatable :: resid(:), workd(:), workl(:), d(:), y(:)
+    real(real64), allocatable :: v(:,:), z(:,:)
+    logical, allocatable :: sel(:)
+
+    flag = LA_INVALID_INPUT_ERROR
+    arpack_status = 0
+    inner_status = 0
+    n = a%size(1)
+    if (n < 2 .or. a%size(2) /= n .or. b%size(1) /= n .or. &
+        b%size(2) /= n .or. solver%size(1) /= n .or. solver%size(2) /= n) return
+    if (k < 1 .or. k >= n .or. .not. ieee_is_finite(sigma)) return
+    nc = int(min(int(n,int64),max(2_int64*k+1_int64,20_int64)))
+    if (present(ncv)) nc = ncv
+    ni = 300
+    if (present(maxiter)) ni = maxiter
+    tolerance = 0d0
+    if (present(tol)) tolerance = tol
+    if (nc <= k .or. nc > n .or. ni < 1 .or. &
+        .not. ieee_is_finite(tolerance) .or. tolerance < 0d0) return
+    if (int(nc,int64)*(int(nc,int64)+8_int64) > huge(n)) return
+    if (int(n,int64)*nc > huge(n) .or. n > huge(n)/3) return
+    lworkl = nc*(nc+8)
+    allocate(resid(n),workd(3*n),workl(lworkl),v(n,nc),d(k), &
+        z(n,k),sel(nc),y(n),stat=stat)
+    if (stat /= 0) then
+        flag = LA_OUT_OF_MEMORY_ERROR
+        return
+    end if
+    iparam = 0
+    iparam(1) = 1
+    iparam(3) = ni
+    iparam(4) = 1
+    iparam(7) = 3
+    ido = 0
+    info = 0
+    nev = k
+    do
+        call dsaupd(ido,'G',n,'LM',nev,tolerance,resid,nc,v,n,iparam,ipntr, &
+            workd,workl,lworkl,info)
+        if (ido == 99) exit
+        i1 = ipntr(1)
+        i2 = ipntr(2)
+        i3 = ipntr(3)
+        select case (ido)
+        case (-1,1)
+            if (ido == -1) then
+                call b%apply(workd(i1:i1+n-1),y)
+            else
+                y = workd(i3:i3+n-1)
+            end if
+            if (.not. all(ieee_is_finite(y))) then
+                flag = LA_INVALID_OPERATION_ERROR
+                return
+            end if
+            call solver%solve(y,workd(i2:i2+n-1),inner_status)
+            if (inner_status /= 0) then
+                flag = LA_INVALID_OPERATION_ERROR
+                return
+            end if
+            if (.not. all(ieee_is_finite(workd(i2:i2+n-1)))) then
+                flag = LA_INVALID_OPERATION_ERROR
+                return
+            end if
+        case (2)
+            call b%apply(workd(i1:i1+n-1),workd(i2:i2+n-1))
+            if (.not. all(ieee_is_finite(workd(i2:i2+n-1)))) then
+                flag = LA_INVALID_OPERATION_ERROR
+                return
+            end if
+        case default
+            flag = LA_INVALID_OPERATION_ERROR
+            return
+        end select
+    end do
+    arpack_status = info
+    if (info /= 0) then
+        flag = LA_CONVERGENCE_ERROR
+        return
+    end if
+    nconv = iparam(5)
+    if (nconv /= k) then
+        flag = LA_CONVERGENCE_ERROR
+        return
+    end if
+    call dseupd(.true.,'A',sel,d,z,n,sigma,'G',n,'LM',nev,tolerance, &
+        resid,nc,v,n,iparam,ipntr,workd,workl,lworkl,info)
+    arpack_status = info
+    if (info /= 0 .or. .not. all(ieee_is_finite(d)) .or. &
+        .not. all(ieee_is_finite(z))) then
+        flag = LA_CONVERGENCE_ERROR
+        return
+    end if
+    allocate(vals(k),vecs(n,k),stat=stat)
+    if (stat /= 0) then
+        if (allocated(vals)) deallocate(vals)
+        if (allocated(vecs)) deallocate(vecs)
+        flag = LA_OUT_OF_MEMORY_ERROR
+        return
+    end if
+    vals = d
+    vecs = z
+    flag = LA_NO_ERROR
+end subroutine
+
 pure function csr_operator_size(this, dim) result(rst)
     !! Queries one dimension of a borrowed CSR matrix.
     class(csr_operator_adapter), intent(in) :: this

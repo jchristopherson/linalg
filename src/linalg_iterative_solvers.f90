@@ -140,22 +140,28 @@ subroutine csr_op_apply(this, x, y)
     !$omp end parallel do
 end subroutine
 
-pure function ilu_op_init(lu, ju) result(rst)
+pure function ilu_op_init(lu, ju, min_parallel_work) result(rst)
     !! Copies precomputed ILUT factors and upper-row pointers; no setup occurs
     !! during APPLY. Factors can come from LU_FACTOR or GET_FACTORED_FORM.
     class(msr_matrix), intent(in) :: lu
         !! Nonempty finite square MSR factors, with inverse upper pivots.
     integer, intent(in) :: ju(:)
         !! N pointers to the upper parts of the factor rows.
+    integer, intent(in), optional :: min_parallel_work
+        !! Nonnegative per-level work threshold; default 262144. Zero disables
+        !! the work threshold, but not the minimum width or runtime checks.
     type(ilu_preconditioner) :: rst
         !! New fixed approximate-inverse operator owning independent copies.
-        !! Invalid factors use ERROR STOP with VALIDATE_MSR_LU's status.
+        !! Invalid factors or threshold use ERROR STOP with an LA_* status.
     integer :: status
     status = validate_msr_lu(lu, ju)
     if (status /= LA_NO_ERROR) error stop status
+    if (present(min_parallel_work)) then
+        if (min_parallel_work < 0) error stop LA_INVALID_INPUT_ERROR
+    end if
     rst%factors = lu
     rst%upper_rows = ju
-    call msr_schedule_arrays(size(lu, 1), lu%indices, ju, rst%sched)
+    call msr_schedule_arrays(size(lu, 1), lu%indices, ju, rst%sched, min_parallel_work)
 end function
 
 pure function ilu_op_size(this, dim) result(rst)

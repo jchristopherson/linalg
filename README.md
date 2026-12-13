@@ -165,6 +165,16 @@ the positive budget for backend matrix-vector products, default 100: it
 includes restart residual products, but not preconditioner applications or
 the final wrapper residual check. It is not a count of Krylov steps.
 
+The optional `min_parallel_work` argument tunes ILUT triangular-level
+parallelism per solver or preconditioner, for example
+`sparse_lu_factorization(sparse, min_parallel_work=524288)` or
+`ilu_preconditioner(factors, upper_rows, min_parallel_work=524288)`.
+It is also available on `pgmres_solve` and `pgmres_solver`. The default is
+262144; zero removes the work threshold but retains the minimum level width
+and OpenMP runtime checks. Negative values are invalid. Updating a
+`sparse_lu_factorization` resets an omitted setting to the default. Tune only
+after measuring the target workload; see the benchmark documentation below.
+
 ## Matrix-Free Iterative Solves
 `gmres_solve` runs a native restarted GMRES with right preconditioning. It accepts
 any real `linear_operator` implementing read-only `size(this, dim)` and
@@ -251,8 +261,12 @@ the operator callbacks are safe to call concurrently.
 
 **OpenMP:** the CMake build requires OpenMP. The CSR matrix-vector product, the
 level-scheduled ILU/LU triangular solves, and the GMRES dot products and norms
-run in parallel once the problem is large enough to benefit. Control the thread
-count with `OMP_NUM_THREADS`.
+use size-based parallelism. Control the thread count with `OMP_NUM_THREADS`.
+Triangular levels also use an empirical work estimate to avoid small parallel
+regions; runtime settings such as `OMP_THREAD_LIMIT` and
+`OMP_MAX_ACTIVE_LEVELS` can limit teams and nesting.
+See [the sparse GMRES benchmark](benchmarks/gmres/README.md)
+for reproducible large-system measurements.
 
 ## External Libraries
 Here is a list of external code libraries utilized by this library.

@@ -49,12 +49,24 @@ add_test(
 add_executable(test_checked_eigen test_checked_eigen.f90)
 target_link_libraries(test_checked_eigen PRIVATE linalg)
 add_test(NAME checked_eigen COMMAND test_checked_eigen)
+add_executable(test_triangular_schedule test_triangular_schedule.f90)
+target_link_libraries(test_triangular_schedule PRIVATE linalg)
+add_test(NAME triangular_schedule COMMAND test_triangular_schedule)
+add_test(NAME triangular_schedule_bad_work COMMAND test_triangular_schedule negative)
+set_tests_properties(triangular_schedule_bad_work PROPERTIES WILL_FAIL TRUE)
 if (${BUILD_SHARED_LIBS} AND WIN32)
     add_custom_command(
         TARGET test_checked_eigen POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy
         $<TARGET_RUNTIME_DLLS:test_checked_eigen>
         $<TARGET_FILE_DIR:test_checked_eigen>
+        COMMAND_EXPAND_LISTS
+    )
+    add_custom_command(
+        TARGET test_triangular_schedule POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+        $<TARGET_RUNTIME_DLLS:test_triangular_schedule>
+        $<TARGET_FILE_DIR:test_triangular_schedule>
         COMMAND_EXPAND_LISTS
     )
 endif()
@@ -67,9 +79,11 @@ foreach(validation_case IN ITEMS
     csr_lu_bad_pointer
     csr_gmres_bad_restart
     csr_gmres_bad_storage
+    csr_gmres_bad_work
     operator_gmres_bad_restart
     csr_operator_bad_storage
     ilu_operator_bad_pointer
+    ilu_operator_bad_work
     csr_eigen_bad_restart
     csr_eigen_bad_budget
     csr_eigen_budget_exhausted

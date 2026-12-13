@@ -278,7 +278,7 @@ contains
         rst = assert(vector, rhs(:,1)) .and. rst
 
         fac = sparse_lu_factorization(csr, droptol = 1.0d0, &
-            tol = tolerance, im = order)
+            tol = tolerance, im = order, min_parallel_work = 0)
         rst = fac%size(1) == order .and. fac%size(2) == order .and. rst
         rst = size(fac, 1) == order .and. .not.fac%is_factored() .and. rst
         call fac%solve_prepared(rhs(:,1), prepared, flag)
@@ -362,6 +362,12 @@ contains
         invalid = sparse_lu_factorization(csr, maxits = 0)
         call invalid%factor(flag)
         rst = flag == LA_INVALID_INPUT_ERROR .and. rst
+        invalid = sparse_lu_factorization(csr, min_parallel_work = -1)
+        call invalid%factor(flag)
+        rst = flag == LA_INVALID_INPUT_ERROR .and. rst
+        call invalid%update(csr)
+        call invalid%factor(flag)
+        rst = flag == LA_NO_ERROR .and. rst
         malformed = csr
         malformed%column_indices(1) = order + 1
         invalid = sparse_lu_factorization(malformed)

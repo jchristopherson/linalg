@@ -1,0 +1,359 @@
+# Sparse GMRES benchmark
+
+Build an optimized version with `BUILD_LINALG_BENCHMARKS=ON`, for example:
+
+```powershell
+cmake --preset gfortran-release-static -DBUILD_LINALG_BENCHMARKS=ON
+cmake --build build\gfortran-release-static
+```
+
+Run `linalg_gmres_benchmark` with positional arguments:
+
+```powershell
+$env:OMP_NUM_THREADS = "1"
+.\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 80 diffusion 3 200
+.\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 160 convection 3 200
+.\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 160 convection 100 200 1e-2 1e-6
+.\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 256 chains 20 100
+.\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 256 chains 20 100 1.4901161193847656e-8 1e-8 524288
+```
+
+Arguments are grid edge length (default 80), problem (`diffusion`,
+`convection`, or `chains`; default `diffusion`), GMRES repetitions (default 3), and ILUT
+application repetitions (default 200), ILUT drop tolerance (default
+`sqrt(epsilon)`), GMRES relative tolerance (default `1e-8`), and minimum
+parallel work (default 262144). All systems have
+`grid**2` unknowns. The symmetric shifted diffusion and nonsymmetric
+convection-diffusion-like problems use five-point stencils; `chains` consists
+of `grid` independent tridiagonal blocks of length `grid`, designed to produce
+wide triangular dependency levels. All use a known, nonconstant solution.
+Grid sizes 80 and 160 give 6,400 and 25,600 unknowns. Larger grids can be used
+subject to memory and runtime limits.
+
+The program reports ILUT factorization plus adapter/schedule setup separately
+from mean application time, repeated preconditioner construction, and GMRES
+solve times. It also separately measures CSR/factor validation, matrix and factor
+copies, and schedule construction. It compares the reusable operator/preconditioner API with the CSR
+API and a prepared `sparse_lu_factorization`; the latter two rebuild their
+internal adapters and schedules per solve. These paths also differ in
+validation and residual handling. It reports matrix and factor
+nonzeros, operator and preconditioner counts, true relative residual and
+relative solution error. It fails on factorization or convergence errors.
+Compare optimized builds using the same machine, compiler, thread count,
+arguments, and environment; repeat measurements to account for timing noise.
+It reports the configured maximum and the actual size of a probe OpenMP team,
+and the number and maximum width of forward/backward levels, including how many
+have at least 256 rows. A probe team does not guarantee every later team has
+the same size. It also reports levels eligible for parallelism by the work
+estimate, irrespective of runtime team restrictions. Set `OMP_NUM_THREADS` to compare serial and parallel execution. This benchmark
+does not change solver defaults or claim to represent every finite-element matrix.
+
+The accompanying synthetic level benchmark isolates triangular substitution:
+
+```powershell
+.\build\gfortran-release-static\benchmarks\gmres\linalg_level_benchmark.exe 256 256 1 100
+.\build\gfortran-release-static\benchmarks\gmres\linalg_level_benchmark.exe 1024 65 64 100
+.\build\gfortran-release-static\benchmarks\gmres\linalg_level_benchmark.exe 4096 16 8 100 outer
+.\build\gfortran-release-static\benchmarks\gmres\linalg_level_benchmark.exe 256 256 1 100 normal 0
+```
+
+Its arguments are level width, depth, off-diagonal degree, repetitions,
+mode (`normal` or `outer`), and minimum parallel work; defaults are
+`256 256 1 100 normal 262144`. The order is
+width times depth. Each row references up to `degree` previous and following
+levels, and the manufactured right-hand side is computed independently of
+the tested solve. Degree zero generates a diagonal factor with one level.
+`outer` runs independent solves concurrently in an OpenMP team with a shared,
+read-only schedule and reports both wall time per batch and wall time divided
+by the number of solves as a throughput measure. It allocates one solution
+vector per maximum thread. It checks every solution against the known answer.
+
+For example, to repeat the multithread measurements with up to four threads:
+
+```powershell
+$env:OMP_DYNAMIC = "FALSE"
+$env:OMP_THREAD_LIMIT = "4"
+$env:OMP_MAX_ACTIVE_LEVELS = "1"
+$env:OMP_PROC_BIND = "FALSE"
+$env:MKL_NUM_THREADS = "1"
+$env:OPENBLAS_NUM_THREADS = "1"
+foreach ($threads in 1, 2, 4) {
+    $env:OMP_NUM_THREADS = "$threads"
+    .\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 160 convection 20 100
+    .\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 256 chains 20 100
+}
+```
+
+## Example measurement
+
+On one Windows run with gfortran 15.2, a Release build, one OpenMP thread,
+and two GMRES repetitions, the following times were observed before and after
+the narrow-level fast path. These are illustrative, not performance guarantees;
+the timer resolution and system load matter for these short solves.
+
+| Problem | ILUT apply before / after (ms) | GMRES before / after (ms) | Matvecs / applies |
+| --- | ---: | ---: | ---: |
+| 80 diffusion | 5.14 / 0.080 | 71-74 / 4 | 14 / 12 |
+| 160 convection | 11.03 / 0.675 | 135-165 / 21-25 | 14 / 12 |
+
+The relative residuals were unchanged at approximately `5.15e-9` and
+`6.16e-9`, respectively. The two problems differ, so compare before and after
+within each row rather than comparing rows against each other.
+
+## Multithread measurements and scheduling
+
+These runs used gfortran 15.2 Release and Windows on an i7-4790K (four physical
+cores, eight logical processors). For each process, `OMP_NUM_THREADS` was set
+to 1, 2, or 4, with `OMP_DYNAMIC=FALSE`, `OMP_THREAD_LIMIT=4`,
+`OMP_MAX_ACTIVE_LEVELS=1`, `OMP_PROC_BIND=FALSE`, and `MKL_NUM_THREADS=1`.
+The observed probe teams matched the requested sizes. The runtime reported
+that affinity binding is unsupported, so the OS could schedule threads on
+shared cores; other users and processes could also contend for CPU time. These
+controls do not prove the machine as a whole was free of oversubscription.
+
+The table compares the initial 256-row ILUT fast path with an isolated control build
+using the former per-level OpenMP `if` directive for both triangular sweeps.
+The builds otherwise used the
+same solver and benchmark source. For each multithreaded configuration, runs
+were interleaved control/256-row/256-row/control; each run used 20 solves and
+100 repeated ILUT applications. Times are ranges of run means in milliseconds.
+
+| Problem | Threads | ILUT apply control / 256-row path | GMRES control / 256-row path |
+| --- | ---: | ---: | ---: |
+| 80 diffusion | 2 | 4.88-5.66 / 0.080 | 65.55-65.90 / 5.40-6.00 |
+| 80 diffusion | 4 | 4.95-5.50 / 0.070-0.080 | 70.30-71.25 / 5.60-5.80 |
+| 160 convection | 2 | 10.49-10.67 / 0.41-0.45 | 141.05-145.65 / 16.45-17.85 |
+| 160 convection | 4 | 10.54-11.12 / 0.42-0.43 | 145.55-147.05 / 16.40-19.25 |
+
+These improvements are relative to the former scheduling implementation at
+the **same** thread count, not speedup from adding threads. Both problems
+performed 14 matrix products and 12 ILUT applications, with unchanged relative
+residuals of approximately `5.15e-9` and `6.16e-9`, respectively. The widest
+triangular levels were 16 and 32 rows, respectively, so none reached the
+then-current 256-row threshold. In two one-thread 256-row-path runs, mean GMRES times
+were 2.80-2.85 ms and 19.05-19.75 ms, respectively; the smaller problem was
+slower with more threads.
+
+At 256 convection (65,536 equations), 256-row-path mean GMRES times from two runs
+of 15 solves were 58.07-68.73 ms with one thread, 67.27-68.20 ms with two,
+and 63.60-64.20 ms with four. All ran 15 matrix products and 13 ILUT
+applications; the relative residual was `6.26e-9`. The widest levels were 52
+rows. These noisy measurements do not establish multithread scaling.
+
+### A threshold counterexample
+
+For four threads, the width-only kernel showed a sharp cost increase
+at the 256-row threshold on the independent-chain problem. Each entry below is the range of two means over 100
+ILUT applications; the grid size is also the number and width of levels in
+each triangular sweep.
+
+| Chain width | Equations | Levels >= 256 per sweep | ILUT apply (ms) | GMRES (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 255 | 65,025 | 0 | 0.71-0.86 | 4.80 |
+| 256 | 65,536 | 256 | 13.99-14.99 | 16.90-16.95 |
+| 257 | 66,049 | 257 | 13.96-14.54 | 17.30-19.40 |
+
+Each chain solve converged in one preconditioner application with a relative
+residual below `2.1e-15`. At width 256, the width-only kernel entered 512 parallel
+regions per application. An isolated diagnostic build that forced triangular
+levels to remain serial by setting the level threshold to `huge(0)` in an
+isolated source copy, while leaving the rest of GMRES multithreaded,
+measured 0.96-1.11 ms per application and 4.65-4.85 ms per solve, versus
+14.25-15.20 ms and 17.00-17.20 ms for the width-only build in an interleaved
+four-thread comparison. This demonstrates excessive parallel-region overhead
+for this pattern, not necessarily too many OS threads.
+
+With `OMP_NUM_THREADS=4` but `OMP_THREAD_LIMIT=1`, the probe observed one
+thread while `omp_get_max_threads()` still reported four. On width 256,
+width-only ILUT applications averaged 3.91-4.06 ms versus 1.00-1.48 ms in the
+serial-level diagnostic. The width-only gate could not guarantee that
+parallel regions contained multiple threads.
+
+### Work-aware scheduling
+
+The triangular schedule caches per-level parallel eligibility. By default, a level must
+have at least 256 rows and an estimated work of at least 262,144, where the
+estimate is the number of rows plus 16 times the number of strict-lower or
+strict-upper entries in that sweep. This empirical weighting also allows very
+wide diagonal levels to qualify. The count stops once the threshold is met.
+These are hardware-dependent heuristics, not operation counts or guarantees
+that a parallel level will be faster.
+
+Set `min_parallel_work` when constructing `ilu_preconditioner` or
+`sparse_lu_factorization`, or when calling `pgmres_solve`, `pgmres_solver`,
+or the low-level `msr_schedule_arrays`. The option is per instance or call;
+there is no process-wide mutable setting. It must be nonnegative and defaults
+to `default_triangular_parallel_work` (262144). Zero disables the work test,
+but the 256-row minimum and OpenMP runtime checks still apply. Large values
+favor serial levels; `huge(0)` is not an absolute serial guarantee if a level
+exceeds that amount of work. For a single-threaded run set `OMP_NUM_THREADS=1`.
+Invalid values produce `LA_INVALID_INPUT_ERROR` where a status is available;
+constructors without a status and the low-level builder use `error stop`.
+An omitted setting on `sparse_lu_factorization%update` resets it to the default.
+Integrations that construct their own solvers, such as a separate diffeq
+dependency, must expose or pass this option to use a nondefault value.
+
+Schedules created manually without eligibility arrays, or with arrays whose
+size no longer matches the level count, calculate eligibility on demand. A
+schedule, including its eligibility metadata, must be rebuilt if the factor
+structure or work threshold changes; modifying the threshold field alone does
+not update cached eligibility. Public procedure signatures and derived-type
+layouts changed; rebuild dependent client code against the updated library.
+
+The solver bypasses parallel regions if the configured maximum thread count
+is one, the thread limit is no greater than the current team size, or the
+maximum active nesting level has been reached. Explicitly enabled nested
+parallelism is retained when capacity allows. The OpenMP runtime
+may still reduce teams because of dynamic adjustment, thread limits, or other
+concurrent work; these checks do not guarantee that every team has multiple
+threads or prevent machine-wide oversubscription. Limit nested work with
+`OMP_MAX_ACTIVE_LEVELS` and choose `OMP_THREAD_LIMIT` and thread counts for the
+application and machine.
+
+On the machine and settings above, interleaved width-only/work-aware/work-aware/
+width-only Release runs used 100 synthetic solves per run. Values are ranges
+of run means in milliseconds; the first three columns specify the synthetic
+arguments. This comparison uses the integrated work-aware kernel and a
+separately built width-only control:
+
+| Width x depth, degree | Threads | Width-only (ms) | Work-aware (ms) |
+| --- | ---: | ---: | ---: |
+| 256 x 256, 1 | 2 | 13.27-13.98 | 0.23-0.24 |
+| 256 x 256, 1 | 4 | 13.62-13.96 | 0.24 |
+| 1024 x 65, 64 | 2 | 12.32-12.39 | 11.26-11.58 |
+| 1024 x 65, 64 | 4 | 8.52-8.73 | 8.25-9.83 |
+| 4096 x 16, 8 | 4 | 1.71-1.73 | 1.53-1.56 |
+| 32768 x 8, 7 | 4 | 3.27-3.30 | 3.26-3.33 |
+| 8192 x 2, 0 | 4 | 0.09 | 0.03 |
+
+Maximum solution errors matched at displayed precision and were at most
+`2.0e-15`. The work-aware path kept 49 of 65 levels per sweep eligible for
+the dense-row case and 7 of 8 for the very wide case. The four-thread dense
+results are variable and include a slower run; a regression on other matrices
+or runtimes is possible. In a separate diagnostic, keeping one persistent
+OpenMP team across the 256 x 256, degree-1 sweeps still took 13.20-13.53 ms
+versus 0.275-0.400 ms for serial levels: barriers alone were costly here.
+For diagonal factors, 65,536 rows took 0.127-0.129 ms with one thread versus
+0.161-0.230 ms with four, whereas 262,144 rows took 0.670-0.675 ms versus
+0.520-0.535 ms. Those measurements motivated including rows in the estimate
+without treating a modest diagonal level like a dense one.
+
+For 256 chains with four threads and 30 solves/100 applications per run,
+the width-only/work-aware ABBA comparison measured 14.24-14.64 / 0.91-1.13 ms
+per ILUT application and 17.97-19.30 / 4.90-5.00 ms per GMRES solve. Both
+used 3 matvecs and 1 application, with relative residual `1.1430e-15`.
+Schedule construction increased from 1.10-1.13 to 1.43-1.53 ms in that batch;
+cached metadata costs setup time and memory, but can be reused with the
+unchanged factor structure. For 160 convection, solve times were
+17.93-18.50 / 17.70-18.57 ms, with identical 14 matvecs, 12 applications,
+and residual `6.1573e-9`; there is no established speedup there.
+
+For 4096 x 16, degree 8, with `OMP_NUM_THREADS=4` and
+`OMP_THREAD_LIMIT=1`, width-only/work-aware solve times were 1.42 /
+1.07-1.12 ms. With four concurrent outer solves and nested parallelism
+disabled, wall time per batch was 2.26-2.33 / 1.63-1.69 ms. Enabling two
+active levels with two outer threads and a four-thread limit also produced
+correct results; actual nested team sizes remain runtime-dependent.
+When the two-thread outer team exhausted `OMP_THREAD_LIMIT=2`, two
+non-interleaved batches with nesting enabled took 1.62-2.01 ms before the
+team-size guard and 1.07-1.40 ms after it. This is noisy supporting evidence,
+not an isolated speedup estimate.
+All timings are illustrative on this shared machine and need validation on
+the target finite-element workload and other OpenMP implementations.
+
+For an example of tuning, four-thread ABBA runs of the configurable synthetic
+benchmark measured the following means (100 solves per run):
+
+| Width x depth, degree | Threshold | Eligible levels per sweep | Mean solve (ms) |
+| --- | ---: | ---: | ---: |
+| 256 x 256, 1 | 0 | 256 | 16.12-16.13 |
+| 256 x 256, 1 | 262144 | 0 | 0.26 |
+| 1024 x 65, 64 | 262144 | 49 | 8.68-9.65 |
+| 1024 x 65, 64 | `huge(0)` | 0 | 12.78-12.83 |
+
+The maximum solution errors matched at displayed precision. In a separate
+256-chain GMRES ABBA run, threshold 0/default measured 14.99-16.07 /
+1.40-1.83 ms per ILUT application and 20.45-25.55 / 5.40-9.15 ms per reused
+operator solve; the residual and 3-matvec/1-apply counts matched. Timings
+were noisy. The examples demonstrate why neither forcing all eligible levels
+parallel nor effectively serializing them is universally best.
+In a later batch including `sparse_lu_factorization%solve_prepared`, threshold
+0/default measured 21.85-26.30 / 9.40-9.45 ms per solve, with residuals below
+`1.15e-15`.
+
+## Follow-up investigation
+
+The following measurements used gfortran 15.2 Release, Windows, one OpenMP
+thread, `OMP_DYNAMIC=FALSE`, `MKL_NUM_THREADS=1`, and the manufactured problems
+above. Results are noisy on a shared machine and do not predict BDF runtime.
+
+An isolated prototype bypassed OpenMP regions in the GMRES dot product and
+scaled norm when only one thread was available. In interleaved baseline,
+prototype, prototype, baseline runs of 100 solves each, mean operator solve
+times were:
+
+| Problem | Baseline (ms) | Prototype (ms) | Matvecs / ILUT applies |
+| --- | ---: | ---: | ---: |
+| 80 diffusion | 3.38-3.51 | 2.80-2.81 | 14 / 12 |
+| 160 convection | 17.37-17.63 | 14.99-15.47 | 14 / 12 |
+
+Residuals and errors matched the preceding table at the displayed precision.
+The single-thread reduction fast path was subsequently implemented.
+
+### Implemented reduction path and repeated solves
+
+With the same compiler and environment, an interleaved baseline/fast-path/
+fast-path/baseline run using identical benchmark code and 150 solves per run
+produced the following mean operator solve times:
+
+| Problem | Baseline (ms) | Fast path (ms) | Matvecs / ILUT applies |
+| --- | ---: | ---: | ---: |
+| 80 diffusion | 3.59-3.72 | 2.83-2.86 | 14 / 12 |
+| 160 convection | 15.51-16.41 | 14.71-14.83 | 14 / 12 |
+
+Both paths produced the same residuals and errors as above at the displayed
+precision. These timings varied between batches, particularly on the larger
+case, so they should not be treated as guaranteed speedups.
+For 160 convection with two threads, a 150-solve ABBA run measured
+18.42-18.47 ms before and 17.51-18.84 ms after; an earlier single fast-path
+run measured 22.22 ms. The two-thread data do not establish a speedup.
+
+For 160 convection, the fast-path runs measured these standalone mean costs:
+
+| Operation | Time (ms) |
+| --- | ---: |
+| Validate CSR and ILUT storage | 0.74-0.79 |
+| Copy CSR matrix | 0.63-0.65 |
+| Copy ILUT factors and upper-row pointers | 0.82-0.83 |
+| Build triangular schedules | 0.29 |
+| Construct reusable ILUT adapter (validation, copy, schedules) | 1.87 |
+
+The CSR API averaged 17.99-18.41 ms per solve, versus 14.71-14.83 ms for
+the reused operator API. This is not a controlled caching speedup: the APIs
+also differ in validation and residual handling, and measurements are noisy.
+The component timings are measured separately and should not be added as an
+exact prediction for a solve. Reusing an existing `csr_operator` and
+`ilu_preconditioner` avoids repeated construction, but is valid only while
+the operator and preconditioner remain appropriate for the problem.
+
+For 160 convection, repeated construction of the validated, owned
+preconditioner and its schedule averaged 1.81-1.88 ms; the baseline CSR API
+averaged 18.33-18.50 ms per solve versus 17.37-17.63 ms for the reusable
+operator API. Their different validation and residual paths mean the difference
+is not an isolated measurement of schedule construction. Factorization plus
+initial preparation took 58-61 ms in these runs, so reuse can matter when the
+same factors remain valid.
+
+With the same problem and 30 solves per setting, changing tolerances gave:
+
+| Drop tolerance | GMRES tolerance | Factor nnz | Mean operator solve (ms) | ILUT applies | Relative error |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| `1.49e-8` | `1e-8` | 280,939 | 17.10 | 12 | `5.64e-9` |
+| `1.49e-8` | `1e-6` | 280,939 | 11.97 | 9 | `1.12e-6` |
+| `1e-2` | `1e-8` | 253,130 | 17.87 | 14 | `6.03e-9` |
+| `1e-1` | `1e-8` | 152,641 | 36.30 | 27 | `5.65e-9` |
+
+These are separate runs, not controlled accuracy experiments. Loosening
+the residual tolerance trades accuracy for speed; more aggressive dropping
+reduced factor storage but increased iteration time here. Adaptive tolerances
+and reuse across changing matrices require application-level validation.

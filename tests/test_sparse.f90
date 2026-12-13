@@ -223,6 +223,9 @@ function test_gmres_sparse_adapters() result(rst)
     preconditioner = ilu_preconditioner(factors, upper_rows)
     call preconditioner%apply(rhs, product)
     rst = assert(product, solve_lu(factors, upper_rows, rhs), tol = 1.0d-12) .and. rst
+    preconditioner = ilu_preconditioner(factors, upper_rows, min_parallel_work = 0)
+    call preconditioner%apply(rhs, product)
+    rst = assert(product, solve_lu(factors, upper_rows, rhs), tol = 1.0d-12) .and. rst
     legacy_solution = pgmres_solver(csr, factors, upper_rows, rhs, tol = 1.0d-11)
 
     csr%values = 0.0d0
@@ -289,6 +292,55 @@ function test_gmres_large_system() result(rst)
         flag = flag, info = details)
     rst = flag == LA_NO_ERROR .and. details%converged
     rst = assert(solution, expected, tol = 1.0d-7) .and. rst
+end function
+
+! ------------------------------------------------------------------------------
+function test_gmres_reduction_paths() result(rst)
+    !! Exercises both reduction paths and scaled norms at extreme magnitudes.
+    use omp_lib, only : omp_get_dynamic, omp_get_max_threads, omp_set_dynamic, omp_set_num_threads
+    use linalg_errors, only : LA_NO_ERROR
+    use linalg_gmres, only : gmres_restarted
+    logical :: rst, dynamic_before
+    integer :: order, i, threads, prior_threads, matvecs, pre_applies, backend, status, magnitude
+    real(real64) :: scale, target
+    real(real64), allocatable :: rhs(:), solution(:), expected(:)
+    type(stencil_test_operator) :: op
+
+    rst = .true.
+    prior_threads = omp_get_max_threads()
+    dynamic_before = omp_get_dynamic()
+    call omp_set_dynamic(.false.)
+    do order = 4095, 4096
+        allocate(op%diagonal(order), rhs(order), solution(order), expected(order))
+        op%diagonal = [(2.0d0 + 0.25d0*cos(real(i, real64)/23.0d0), i = 1, order)]
+        op%lower = 0.0d0
+        op%upper = 0.0d0
+        expected = [(1.0d0 + 0.1d0*sin(real(i, real64)/17.0d0), i = 1, order)]
+        do magnitude = 1, 2
+            if (magnitude == 1) then
+                scale = 1.0d200
+            else
+                scale = 1.0d-200
+            end if
+            rhs = (scale * op%diagonal) * expected
+            target = 1.0d-10 * sqrt(real(order, real64)) * scale
+            do threads = 1, 2
+                call omp_set_num_threads(threads)
+                solution = 0.0d0
+                matvecs = 0
+                pre_applies = 0
+                call gmres_restarted(op, rhs, solution, target, 10, 100, .false., &
+                    matvecs=matvecs, pre_applies=pre_applies, backend_status=backend, status=status)
+                rst = status == LA_NO_ERROR .and. backend == 0 .and. rst
+                rst = matvecs > 3 .and. pre_applies == 0 .and. rst
+                rst = maxval(abs(solution/scale - expected)) < 1.0d-8 .and. rst
+            end do
+        end do
+        deallocate(op%diagonal, rhs, solution, expected)
+    end do
+    call omp_set_num_threads(prior_threads)
+    call omp_set_dynamic(dynamic_before)
+    if (.not.rst) print '(A)', 'Test Failed: GMRES Reduction Paths'
 end function
 
 ! ------------------------------------------------------------------------------
@@ -894,6 +946,16 @@ function test_csr_solver_validation() result(rst)
     rst = assert(solution, function_solution, tol = 1.0d-12) .and. rst
     rst = norm2(rhs - matmul(csr, solution)) <= 1.0d-12 * norm2(rhs) .and. rst
     rst = assert(rhs, saved_rhs) .and. rst
+    function_solution = pgmres_solver(csr, factors, upper_rows, rhs, tol = 1.0d-12, min_parallel_work = 0)
+    call pgmres_solve(csr, factors, upper_rows, rhs, solution, tol = 1.0d-12, &
+        flag = flag, min_parallel_work = huge(0))
+    rst = flag == LA_NO_ERROR .and. rst
+    rst = assert(solution, function_solution, tol = 1.0d-12) .and. rst
+    call pgmres_solve(csr, factors, upper_rows, rhs, solution, flag = flag, min_parallel_work = -1)
+    rst = flag == LA_INVALID_INPUT_ERROR .and. .not.allocated(solution) .and. rst
+    call pgmres_solve(csr, factors, upper_rows, [0.0d0, 0.0d0, 0.0d0], solution, &
+        flag = flag, min_parallel_work = -1)
+    rst = flag == LA_INVALID_INPUT_ERROR .and. .not.allocated(solution) .and. rst
 
     call pgmres_solve(csr, factors, upper_rows, [0.0d0, 0.0d0, 0.0d0], &
         solution, flag = flag)
@@ -1070,6 +1132,8 @@ subroutine run_csr_solver_error_case(case_name)
     case ('csr_gmres_bad_storage')
         factors%indices(5) = 1
         solution = pgmres_solver(csr, factors, upper_rows, rhs)
+    case ('csr_gmres_bad_work')
+        solution = pgmres_solver(csr, factors, upper_rows, rhs, min_parallel_work = -1)
     case ('operator_gmres_bad_restart')
         op = csr_operator(csr)
         call gmres_solve(op, rhs, solution, im = 0)
@@ -1079,6 +1143,8 @@ subroutine run_csr_solver_error_case(case_name)
     case ('ilu_operator_bad_pointer')
         upper_rows(2) = 100
         preconditioner = ilu_preconditioner(factors, upper_rows)
+    case ('ilu_operator_bad_work')
+        preconditioner = ilu_preconditioner(factors, upper_rows, min_parallel_work = -1)
     end select
 end subroutine
 

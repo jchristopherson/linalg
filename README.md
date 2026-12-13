@@ -251,8 +251,12 @@ the operator callbacks are safe to call concurrently.
 
 **OpenMP:** the CMake build requires OpenMP. The CSR matrix-vector product, the
 level-scheduled ILU/LU triangular solves, and the GMRES dot products and norms
-run in parallel once the problem is large enough to benefit. Control the thread
-count with `OMP_NUM_THREADS`.
+use size-based parallelism. Control the thread count with `OMP_NUM_THREADS`.
+Triangular levels also use an empirical work estimate to avoid small parallel
+regions; runtime settings such as `OMP_THREAD_LIMIT` and
+`OMP_MAX_ACTIVE_LEVELS` can limit teams and nesting.
+See [the sparse GMRES benchmark](benchmarks/gmres/README.md)
+for reproducible large-system measurements.
 
 ## External Libraries
 Here is a list of external code libraries utilized by this library.

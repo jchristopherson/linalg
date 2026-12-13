@@ -292,6 +292,55 @@ function test_gmres_large_system() result(rst)
 end function
 
 ! ------------------------------------------------------------------------------
+function test_gmres_reduction_paths() result(rst)
+    !! Exercises both reduction paths and scaled norms at extreme magnitudes.
+    use omp_lib, only : omp_get_dynamic, omp_get_max_threads, omp_set_dynamic, omp_set_num_threads
+    use linalg_errors, only : LA_NO_ERROR
+    use linalg_gmres, only : gmres_restarted
+    logical :: rst, dynamic_before
+    integer :: order, i, threads, prior_threads, matvecs, pre_applies, backend, status, magnitude
+    real(real64) :: scale, target
+    real(real64), allocatable :: rhs(:), solution(:), expected(:)
+    type(stencil_test_operator) :: op
+
+    rst = .true.
+    prior_threads = omp_get_max_threads()
+    dynamic_before = omp_get_dynamic()
+    call omp_set_dynamic(.false.)
+    do order = 4095, 4096
+        allocate(op%diagonal(order), rhs(order), solution(order), expected(order))
+        op%diagonal = [(2.0d0 + 0.25d0*cos(real(i, real64)/23.0d0), i = 1, order)]
+        op%lower = 0.0d0
+        op%upper = 0.0d0
+        expected = [(1.0d0 + 0.1d0*sin(real(i, real64)/17.0d0), i = 1, order)]
+        do magnitude = 1, 2
+            if (magnitude == 1) then
+                scale = 1.0d200
+            else
+                scale = 1.0d-200
+            end if
+            rhs = (scale * op%diagonal) * expected
+            target = 1.0d-10 * sqrt(real(order, real64)) * scale
+            do threads = 1, 2
+                call omp_set_num_threads(threads)
+                solution = 0.0d0
+                matvecs = 0
+                pre_applies = 0
+                call gmres_restarted(op, rhs, solution, target, 10, 100, .false., &
+                    matvecs=matvecs, pre_applies=pre_applies, backend_status=backend, status=status)
+                rst = status == LA_NO_ERROR .and. backend == 0 .and. rst
+                rst = matvecs > 3 .and. pre_applies == 0 .and. rst
+                rst = maxval(abs(solution/scale - expected)) < 1.0d-8 .and. rst
+            end do
+        end do
+        deallocate(op%diagonal, rhs, solution, expected)
+    end do
+    call omp_set_num_threads(prior_threads)
+    call omp_set_dynamic(dynamic_before)
+    if (.not.rst) print '(A)', 'Test Failed: GMRES Reduction Paths'
+end function
+
+! ------------------------------------------------------------------------------
 function test_csr_1() result(rst)
     ! Arguments
     logical :: rst

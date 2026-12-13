@@ -3,6 +3,8 @@ module linalg_sparse_kernels
     !! used by LINALG_SPARSE and LINALG_LU. Routines operate on raw arrays with
     !! 1-based pointers and assume the caller has validated the storage.
     use iso_fortran_env, only : real64
+    use omp_lib, only : omp_get_max_threads, omp_get_num_threads, omp_get_thread_limit, &
+        omp_get_active_level, omp_get_max_active_levels
     implicit none
     private
     public :: csr_find_entry
@@ -22,9 +24,10 @@ module linalg_sparse_kernels
     public :: sparse_lu_factor
     public :: sparse_lu_solve
 
-    ! Levels with fewer rows than this are solved serially, since a thread
-    ! team costs more than the work it would divide.
+    ! Empirical row and entry weights for amortizing a per-level team.
     integer, parameter :: omp_min_level_rows = 256
+    integer, parameter :: omp_min_level_work = 262144
+    integer, parameter :: omp_entry_work = 16
 
     type :: triangular_schedule
         !! Level sets for the forward and backward triangular solves of a
@@ -38,6 +41,9 @@ module linalg_sparse_kernels
             !! Start of each backward level within BWD_ROWS; NLEV+1 entries.
         integer, allocatable, dimension(:) :: bwd_rows
             !! Row indices grouped by backward level, in ascending order.
+        logical, allocatable, dimension(:) :: fwd_parallel, bwd_parallel
+            !! Work-based eligibility derived from the factor structure, with
+            !! one entry per level. Leave unallocated for manual schedules.
     end type
 
     type :: sparse_lu_factors
@@ -743,14 +749,52 @@ pure subroutine msr_schedule_arrays(n, lu_ind, ju, sched)
 
     call group_by_level(fl, sched%fwd_ptr, sched%fwd_rows)
     call group_by_level(bl, sched%bwd_ptr, sched%bwd_rows)
+    allocate(sched%fwd_parallel(size(sched%fwd_ptr)-1), sched%bwd_parallel(size(sched%bwd_ptr)-1))
+    do lev = 1, size(sched%fwd_parallel)
+        sched%fwd_parallel(lev) = level_has_parallel_work(sched%fwd_ptr(lev), sched%fwd_ptr(lev+1), &
+            sched%fwd_rows, lu_ind, ju, .true.)
+    end do
+    do lev = 1, size(sched%bwd_parallel)
+        sched%bwd_parallel(lev) = level_has_parallel_work(sched%bwd_ptr(lev), sched%bwd_ptr(lev+1), &
+            sched%bwd_rows, lu_ind, ju, .false.)
+    end do
 end subroutine
+
+! ------------------------------------------------------------------------------
+pure logical function level_has_parallel_work(first, last, rows, lu_ind, ju, forward) result(enough)
+    integer, intent(in) :: first, last, rows(:), lu_ind(:), ju(:)
+    logical, intent(in) :: forward
+    integer :: p, i, work, row_work
+
+    enough = .false.
+    work = last - first
+    if (work < omp_min_level_rows) return
+    if (work >= omp_min_level_work) then
+        enough = .true.
+        return
+    end if
+    do p = first, last - 1
+        i = rows(p)
+        if (forward) then
+            row_work = ju(i) - lu_ind(i)
+        else
+            row_work = lu_ind(i+1) - ju(i)
+        end if
+        if (row_work >= (omp_min_level_work - work + omp_entry_work - 1) / omp_entry_work) then
+            enough = .true.
+            return
+        end if
+        work = work + omp_entry_work * row_work
+    end do
+end function
 
 ! ------------------------------------------------------------------------------
 subroutine msr_lu_solve_scheduled(n, rhs, sol, lu_val, lu_ind, ju, sched)
     !! Solves (L*U)*X = RHS by sweeping the MSR factors, but processes each level
-    !! of SCHED as a parallel loop. Levels with fewer than OMP_MIN_LEVEL_ROWS
-    !! rows run serially. Results match the serial solve; only the order of
-    !! independent rows changes. Without OpenMP the directives are comments.
+    !! of SCHED in parallel when it has enough rows and work. Levels bypass
+    !! OpenMP regions when runtime settings prohibit nested or multi-threaded
+    !! teams. Actual team size remains subject to the OpenMP runtime. Results
+    !! match the serial solve.
     integer, intent(in) :: n
         !! Order of the factors.
     real(real64), intent(in) :: rhs(:)
@@ -766,39 +810,83 @@ subroutine msr_lu_solve_scheduled(n, rhs, sol, lu_val, lu_ind, ju, sched)
     type(triangular_schedule), intent(in) :: sched
         !! Level sets from MSR_SCHEDULE_ARRAYS for these factors.
 
-    integer :: l, p, i, k, cnt
+    integer :: l, p, i, k
+    logical :: parallel_enabled, run_parallel, have_fwd_parallel, have_bwd_parallel
     real(real64) :: s
+
+    parallel_enabled = omp_get_max_threads() > 1 .and. omp_get_thread_limit() > omp_get_num_threads() .and. &
+        omp_get_active_level() < omp_get_max_active_levels()
+    have_fwd_parallel = .false.
+    have_bwd_parallel = .false.
+    if (allocated(sched%fwd_parallel)) have_fwd_parallel = size(sched%fwd_parallel) == size(sched%fwd_ptr) - 1
+    if (allocated(sched%bwd_parallel)) have_bwd_parallel = size(sched%bwd_parallel) == size(sched%bwd_ptr) - 1
 
     ! Forward substitution, one level at a time
     do l = 1, size(sched%fwd_ptr) - 1
-        cnt = sched%fwd_ptr(l+1) - sched%fwd_ptr(l)
-        !$omp parallel do default(shared) private(p, i, k, s) &
-        !$omp schedule(static) if(cnt >= omp_min_level_rows)
-        do p = sched%fwd_ptr(l), sched%fwd_ptr(l+1) - 1
-            i = sched%fwd_rows(p)
-            s = rhs(i)
-            do k = lu_ind(i), ju(i) - 1
-                s = s - lu_val(k) * sol(lu_ind(k))
+        run_parallel = .false.
+        if (parallel_enabled) then
+            if (have_fwd_parallel) then
+                run_parallel = sched%fwd_parallel(l)
+            else
+                run_parallel = level_has_parallel_work(sched%fwd_ptr(l), sched%fwd_ptr(l+1), &
+                    sched%fwd_rows, lu_ind, ju, .true.)
+            end if
+        end if
+        if (run_parallel) then
+            !$omp parallel do default(shared) private(p, i, k, s) schedule(static)
+            do p = sched%fwd_ptr(l), sched%fwd_ptr(l+1) - 1
+                i = sched%fwd_rows(p)
+                s = rhs(i)
+                do k = lu_ind(i), ju(i) - 1
+                    s = s - lu_val(k) * sol(lu_ind(k))
+                end do
+                sol(i) = s
             end do
-            sol(i) = s
-        end do
-        !$omp end parallel do
+            !$omp end parallel do
+        else
+            do p = sched%fwd_ptr(l), sched%fwd_ptr(l+1) - 1
+                i = sched%fwd_rows(p)
+                s = rhs(i)
+                do k = lu_ind(i), ju(i) - 1
+                    s = s - lu_val(k) * sol(lu_ind(k))
+                end do
+                sol(i) = s
+            end do
+        end if
     end do
 
     ! Backward substitution, one level at a time
     do l = 1, size(sched%bwd_ptr) - 1
-        cnt = sched%bwd_ptr(l+1) - sched%bwd_ptr(l)
-        !$omp parallel do default(shared) private(p, i, k, s) &
-        !$omp schedule(static) if(cnt >= omp_min_level_rows)
-        do p = sched%bwd_ptr(l), sched%bwd_ptr(l+1) - 1
-            i = sched%bwd_rows(p)
-            s = sol(i)
-            do k = ju(i), lu_ind(i+1) - 1
-                s = s - lu_val(k) * sol(lu_ind(k))
+        run_parallel = .false.
+        if (parallel_enabled) then
+            if (have_bwd_parallel) then
+                run_parallel = sched%bwd_parallel(l)
+            else
+                run_parallel = level_has_parallel_work(sched%bwd_ptr(l), sched%bwd_ptr(l+1), &
+                    sched%bwd_rows, lu_ind, ju, .false.)
+            end if
+        end if
+        if (run_parallel) then
+            !$omp parallel do default(shared) private(p, i, k, s) schedule(static)
+            do p = sched%bwd_ptr(l), sched%bwd_ptr(l+1) - 1
+                i = sched%bwd_rows(p)
+                s = sol(i)
+                do k = ju(i), lu_ind(i+1) - 1
+                    s = s - lu_val(k) * sol(lu_ind(k))
+                end do
+                sol(i) = s * lu_val(i)
             end do
-            sol(i) = s * lu_val(i)
-        end do
-        !$omp end parallel do
+            !$omp end parallel do
+        else
+            do p = sched%bwd_ptr(l), sched%bwd_ptr(l+1) - 1
+                i = sched%bwd_rows(p)
+                s = sol(i)
+                do k = ju(i), lu_ind(i+1) - 1
+                    s = s - lu_val(k) * sol(lu_ind(k))
+                end do
+                sol(i) = s * lu_val(i)
+            end do
+        end if
     end do
 end subroutine
 

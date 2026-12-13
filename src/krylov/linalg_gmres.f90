@@ -4,6 +4,7 @@ module linalg_gmres
     !! applies only the operators it is given and never forms the matrix.
     use iso_fortran_env, only : int32, int64, real64
     use ieee_arithmetic, only : ieee_is_finite
+    use omp_lib, only : omp_get_max_threads
     use linalg_errors
     use linalg_linear_operators, only : linear_operator
     implicit none
@@ -220,12 +221,17 @@ function vec_dot(x, y) result(rst)
         !! The dot product.
     integer :: i
     rst = 0.0d0
-    !$omp parallel do default(shared) private(i) reduction(+:rst) &
-    !$omp schedule(static) if(size(x) >= omp_min_length)
-    do i = 1, size(x)
-        rst = rst + x(i) * y(i)
-    end do
-    !$omp end parallel do
+    if (size(x) >= omp_min_length .and. omp_get_max_threads() > 1) then
+        !$omp parallel do default(shared) private(i) reduction(+:rst) schedule(static)
+        do i = 1, size(x)
+            rst = rst + x(i) * y(i)
+        end do
+        !$omp end parallel do
+    else
+        do i = 1, size(x)
+            rst = rst + x(i) * y(i)
+        end do
+    end if
 end function
 
 ! ------------------------------------------------------------------------------
@@ -239,24 +245,36 @@ function vec_norm2(x) result(rst)
         !! The Euclidean norm of X.
     real(real64) :: scl, acc
     integer :: i
+    logical :: use_parallel
+    use_parallel = size(x) >= omp_min_length .and. omp_get_max_threads() > 1
     scl = 0.0d0
-    !$omp parallel do default(shared) private(i) reduction(max:scl) &
-    !$omp schedule(static) if(size(x) >= omp_min_length)
-    do i = 1, size(x)
-        scl = max(scl, abs(x(i)))
-    end do
-    !$omp end parallel do
+    if (use_parallel) then
+        !$omp parallel do default(shared) private(i) reduction(max:scl) schedule(static)
+        do i = 1, size(x)
+            scl = max(scl, abs(x(i)))
+        end do
+        !$omp end parallel do
+    else
+        do i = 1, size(x)
+            scl = max(scl, abs(x(i)))
+        end do
+    end if
     if (scl == 0.0d0 .or. .not.ieee_is_finite(scl)) then
         rst = scl
         return
     end if
     acc = 0.0d0
-    !$omp parallel do default(shared) private(i) reduction(+:acc) &
-    !$omp schedule(static) if(size(x) >= omp_min_length)
-    do i = 1, size(x)
-        acc = acc + (x(i) / scl)**2
-    end do
-    !$omp end parallel do
+    if (use_parallel) then
+        !$omp parallel do default(shared) private(i) reduction(+:acc) schedule(static)
+        do i = 1, size(x)
+            acc = acc + (x(i) / scl)**2
+        end do
+        !$omp end parallel do
+    else
+        do i = 1, size(x)
+            acc = acc + (x(i) / scl)**2
+        end do
+    end if
     rst = scl * sqrt(acc)
 end function
 

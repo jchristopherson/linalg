@@ -11,6 +11,7 @@ program linalg_gmres_benchmark
     integer, parameter :: wide_level_rows = 256
     integer :: grid, repeats, applications, n, nnz, i, j, k, row, flag, run, team_size
     integer :: fwd_max, bwd_max, fwd_wide, bwd_wide
+    integer :: min_parallel_work
     integer, allocatable :: rows(:), cols(:), ju(:), ju_copy(:)
     real(real64), allocatable :: values(:), exact(:), rhs(:), x(:), work(:)
     real(real64) :: t0, setup_time, apply_time, solve_time, residual, error, drop_tol, tol, elapsed
@@ -21,6 +22,7 @@ program linalg_gmres_benchmark
     type(triangular_schedule) :: sched
     type(csr_operator) :: op
     type(ilu_preconditioner) :: pre
+    type(sparse_lu_factorization) :: solver
     type(iterative_solver_info) :: info
 
     grid = 80
@@ -29,7 +31,9 @@ program linalg_gmres_benchmark
     applications = 200
     drop_tol = sqrt(epsilon(0.0d0))
     tol = 1.0d-8
-    if (command_argument_count() > 6) error stop 'Usage: benchmark [grid] [problem] [solves] [applies] [drop] [tol]'
+    min_parallel_work = default_triangular_parallel_work
+    if (command_argument_count() > 7) &
+        error stop 'Usage: benchmark [grid] [problem] [solves] [applies] [drop] [tol] [min_work]'
     if (command_argument_count() >= 1) then
         call get_command_argument(1, arg)
         read(arg, *, iostat=flag) grid
@@ -55,6 +59,11 @@ program linalg_gmres_benchmark
         call get_command_argument(6, arg)
         read(arg, *, iostat=flag) tol
         if (flag /= 0) error stop 'Invalid GMRES tolerance'
+    end if
+    if (command_argument_count() >= 7) then
+        call get_command_argument(7, arg)
+        read(arg, *, iostat=flag) min_parallel_work
+        if (flag /= 0 .or. min_parallel_work < 0) error stop 'Invalid work threshold'
     end if
     if (grid < 2 .or. grid > 10000 .or. repeats < 1 .or. applications < 1) &
         error stop 'Grid must be 2..10000 and counts must be positive'
@@ -105,7 +114,7 @@ program linalg_gmres_benchmark
     t0 = omp_get_wtime()
     call lu_factor(a, factors, ju, droptol=drop_tol, flag=flag)
     if (flag /= LA_NO_ERROR) error stop 'ILUT factorization failed'
-    pre = ilu_preconditioner(factors, ju)
+    pre = ilu_preconditioner(factors, ju, min_parallel_work)
     setup_time = omp_get_wtime() - t0
 
     t0 = omp_get_wtime()
@@ -120,10 +129,11 @@ program linalg_gmres_benchmark
         ', observed team: ', team_size, ', available processors: ', omp_get_num_procs()
     write(*, '(a,i0,a,i0,a,i0)') 'equations: ', n, ', matrix nnz: ', nnz, ', factor nnz: ', factors%nnz
     write(*, '(a,es12.4,a,es12.4)') 'drop tolerance: ', drop_tol, ', GMRES tolerance: ', tol
+    write(*, '(a,i0)') 'minimum parallel work: ', min_parallel_work
     write(*, '(a,es12.4,a,es12.4)') 'factor+prepare (s): ', setup_time, ', ILUT apply (s): ', apply_time
     t0 = omp_get_wtime()
     do run = 1, repeats
-        pre = ilu_preconditioner(factors, ju)
+        pre = ilu_preconditioner(factors, ju, min_parallel_work)
     end do
     write(*, '(a,es12.4)') 'mean preconditioner preparation (s): ', (omp_get_wtime() - t0) / real(repeats, real64)
 
@@ -150,7 +160,7 @@ program linalg_gmres_benchmark
     write(*, '(a,es12.4)') 'mean ILUT and pointer copy (s): ', (omp_get_wtime() - t0) / real(repeats, real64)
     t0 = omp_get_wtime()
     do run = 1, repeats
-        call msr_schedule_arrays(n, factors%indices, ju, sched)
+        call msr_schedule_arrays(n, factors%indices, ju, sched, min_parallel_work)
     end do
     if (sched%fwd_ptr(size(sched%fwd_ptr)) /= n+1 .or. &
         sched%bwd_ptr(size(sched%bwd_ptr)) /= n+1) error stop 'Schedule failed'
@@ -189,7 +199,8 @@ program linalg_gmres_benchmark
     elapsed = 0.0d0
     do run = 1, repeats
         t0 = omp_get_wtime()
-        call pgmres_solve(a, factors, ju, rhs, x, tol=tol, im=min(n,30), maxits=500, flag=flag)
+        call pgmres_solve(a, factors, ju, rhs, x, tol=tol, im=min(n,30), maxits=500, &
+            flag=flag, min_parallel_work=min_parallel_work)
         elapsed = elapsed + omp_get_wtime() - t0
         if (flag /= LA_NO_ERROR) error stop 'CSR GMRES failed'
         call op%apply(x, work)
@@ -197,6 +208,22 @@ program linalg_gmres_benchmark
         if (.not.ieee_is_finite(residual) .or. residual > tol) error stop 'CSR residual exceeds tolerance'
     end do
     write(*, '(a,es12.4,a,es12.4)') 'mean CSR solve (s): ', elapsed / real(repeats, real64), &
+        ', relative residual: ', residual
+    solver = sparse_lu_factorization(a, droptol=drop_tol, tol=tol, im=min(n,30), &
+        maxits=500, min_parallel_work=min_parallel_work)
+    call solver%factor(flag)
+    if (flag /= LA_NO_ERROR) error stop 'Sparse solver factorization failed'
+    elapsed = 0.0d0
+    do run = 1, repeats
+        t0 = omp_get_wtime()
+        call solver%solve_prepared(rhs, x, flag)
+        elapsed = elapsed + omp_get_wtime() - t0
+        if (flag /= LA_NO_ERROR) error stop 'Sparse solver GMRES failed'
+        call op%apply(x, work)
+        residual = norm2(rhs-work) / norm2(rhs)
+        if (.not.ieee_is_finite(residual) .or. residual > tol) error stop 'Sparse solver residual exceeds tolerance'
+    end do
+    write(*, '(a,es12.4,a,es12.4)') 'mean prepared sparse solve (s): ', elapsed / real(repeats, real64), &
         ', relative residual: ', residual
 contains
     subroutine add(r, c, value)

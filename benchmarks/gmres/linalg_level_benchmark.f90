@@ -2,10 +2,12 @@ program linalg_level_benchmark
     use iso_fortran_env, only : int64, real64
     use ieee_arithmetic, only : ieee_is_finite
     use omp_lib, only : omp_get_max_threads, omp_get_num_threads, omp_get_thread_num, omp_get_wtime
-    use linalg_sparse_kernels, only : triangular_schedule, msr_schedule_arrays, msr_lu_solve_scheduled
+    use linalg_sparse_kernels, only : triangular_schedule, msr_schedule_arrays, msr_lu_solve_scheduled, &
+        default_triangular_parallel_work
     implicit none
 
     integer :: width, depth, degree, repeats, n, i, level, k, p, run, status, team_size, tid
+    integer :: min_parallel_work
     integer(int64) :: entries, order64
     integer, allocatable :: indices(:), ju(:)
     real(real64), allocatable :: values(:), expected(:), ux(:), rhs(:), sol(:,:)
@@ -18,7 +20,9 @@ program linalg_level_benchmark
     degree = 1
     repeats = 100
     mode = 'normal'
-    if (command_argument_count() > 5) error stop 'Usage: level_benchmark [width] [depth] [degree] [repeats] [normal|outer]'
+    min_parallel_work = default_triangular_parallel_work
+    if (command_argument_count() > 6) &
+        error stop 'Usage: level_benchmark [width] [depth] [degree] [repeats] [normal|outer] [min_work]'
     if (command_argument_count() >= 1) then
         call get_command_argument(1, arg)
         read(arg, *, iostat=status) width
@@ -40,6 +44,11 @@ program linalg_level_benchmark
         if (status /= 0) error stop 'Invalid repetitions'
     end if
     if (command_argument_count() >= 5) call get_command_argument(5, mode)
+    if (command_argument_count() >= 6) then
+        call get_command_argument(6, arg)
+        read(arg, *, iostat=status) min_parallel_work
+        if (status /= 0 .or. min_parallel_work < 0) error stop 'Invalid work threshold'
+    end if
     if (mode /= 'normal' .and. mode /= 'outer') error stop 'Invalid mode'
     if (width < 1 .or. depth < 2 .or. depth > 100000 .or. degree < 0 .or. &
         degree >= depth .or. degree > 1024 .or. repeats < 1) error stop 'Arguments out of range'
@@ -92,7 +101,7 @@ program linalg_level_benchmark
             rhs(i) = rhs(i) + values(k)*ux(indices(k))
         end do
     end do
-    call msr_schedule_arrays(n, indices, ju, sched)
+    call msr_schedule_arrays(n, indices, ju, sched, min_parallel_work)
     team_size = 1
     !$omp parallel default(shared)
     !$omp single
@@ -128,6 +137,7 @@ program linalg_level_benchmark
         ', factor off-diagonals: ', entries
     write(*, '(a,i0,a,i0)') 'forward levels: ', size(sched%fwd_ptr)-1, &
         ', backward levels: ', size(sched%bwd_ptr)-1
+    write(*, '(a,i0)') 'minimum parallel work: ', min_parallel_work
     write(*, '(a,i0,a,i0)') 'work-eligible forward levels: ', count(sched%fwd_parallel), &
         ', backward levels: ', count(sched%bwd_parallel)
     if (mode == 'outer') then

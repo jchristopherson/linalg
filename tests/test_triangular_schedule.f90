@@ -4,10 +4,17 @@ program test_triangular_schedule
     use linalg_sparse_kernels, only : triangular_schedule, msr_schedule_arrays, msr_lu_solve_scheduled
     implicit none
     integer :: width, n, i, p, threads
+    character(len=16) :: test_case
     integer, allocatable :: indices(:), ju(:)
     real(real64), allocatable :: values(:), rhs(:), expected(:), sol(:), ux(:)
     type(triangular_schedule) :: sched
 
+    if (command_argument_count() > 0) then
+        call get_command_argument(1, test_case)
+        if (test_case /= 'negative') error stop 'Unknown test case'
+        call msr_schedule_arrays(0, [0], [integer ::], sched, min_parallel_work=-1)
+        stop 0
+    end if
     call omp_set_dynamic(.false.)
     do width = 255, 257
         n = 2*width
@@ -44,6 +51,20 @@ program test_triangular_schedule
             call msr_lu_solve_scheduled(n, rhs, sol, values, indices, ju, sched)
             if (maxval(abs(sol-expected)) > 1.0d-12) error stop 'Triangular solve mismatch'
         end do
+        call msr_schedule_arrays(n, indices, ju, sched, min_parallel_work=0)
+        if (any(sched%fwd_parallel .neqv. (width >= 256))) error stop 'Bad zero forward threshold'
+        if (any(sched%bwd_parallel .neqv. (width >= 256))) error stop 'Bad zero backward threshold'
+        call msr_lu_solve_scheduled(n, rhs, sol, values, indices, ju, sched)
+        if (maxval(abs(sol-expected)) > 1.0d-12) error stop 'Custom threshold solve mismatch'
+        call msr_schedule_arrays(n, indices, ju, sched, min_parallel_work=huge(0))
+        if (any(sched%fwd_parallel) .or. any(sched%bwd_parallel)) error stop 'Bad maximum threshold'
+        if (width == 256) then
+            call msr_schedule_arrays(n, indices, ju, sched, min_parallel_work=17*width)
+            if (sched%fwd_parallel(1) .or. .not.sched%fwd_parallel(2)) error stop 'Bad forward threshold boundary'
+            if (sched%bwd_parallel(1) .or. .not.sched%bwd_parallel(2)) error stop 'Bad backward threshold boundary'
+            call msr_schedule_arrays(n, indices, ju, sched, min_parallel_work=17*width+1)
+            if (any(sched%fwd_parallel) .or. any(sched%bwd_parallel)) error stop 'Bad threshold boundary plus one'
+        end if
         deallocate(indices, ju, values, rhs, expected, sol, ux)
     end do
     call test_work_threshold()
@@ -106,6 +127,7 @@ contains
             manual%fwd_rows = built%fwd_rows
             manual%bwd_ptr = built%bwd_ptr
             manual%bwd_rows = built%bwd_rows
+            manual%min_parallel_work = 0
             do thread_count = 1, 2
                 call omp_set_num_threads(thread_count)
                 call msr_lu_solve_scheduled(order, b, result, val, ind, upper, built)

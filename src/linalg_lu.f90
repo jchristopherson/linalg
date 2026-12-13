@@ -8,7 +8,7 @@ module linalg_lu
     use linalg_basic
     use lapack
     use linalg_sparse_kernels, only : ilut_factor_arrays, triangular_schedule, &
-        msr_schedule_arrays, msr_lu_solve_scheduled
+        msr_schedule_arrays, msr_lu_solve_scheduled, default_triangular_parallel_work
     use ieee_arithmetic, only : ieee_value, ieee_quiet_nan, ieee_is_finite
     use linalg_types
     implicit none
@@ -82,6 +82,8 @@ module linalg_lu
             !! Budget for backend operator products.
         integer, private :: restart = 50
             !! GMRES restart length, bounded by the matrix order.
+        integer, private :: min_parallel_work = default_triangular_parallel_work
+            !! Minimum work for a parallel ILUT triangular level.
     contains
         procedure, public :: is_factored => sluf_is_factored
             !! Queries whether the cached ILUT preconditioner is ready.
@@ -138,7 +140,7 @@ contains
 ! ******************************************************************************
 ! SPARSE_LU_FACTORIZATION MEMBERS
 ! ------------------------------------------------------------------------------
-function sluf_init(a, droptol, tol, maxits, im) result(rst)
+function sluf_init(a, droptol, tol, maxits, im, min_parallel_work) result(rst)
     !! Constructs a sparse solver. The matrix and controls are stored without
     !! factorization; FACTOR or the first solve validates them.
     class(csr_matrix), intent(in) :: a
@@ -155,13 +157,15 @@ function sluf_init(a, droptol, tol, maxits, im) result(rst)
         !! or preconditioner applications. Not a Krylov-step count.
     integer, intent(in), optional :: im
         !! Restart length in [1, N]; default MIN(N, 50).
+    integer, intent(in), optional :: min_parallel_work
+        !! Nonnegative ILUT level work threshold; default 262144.
     type(sparse_lu_factorization) :: rst
         !! New unfactored solver owning its own copy of A and the controls.
 
-    call rst%update(a, droptol, tol, maxits, im)
+    call rst%update(a, droptol, tol, maxits, im, min_parallel_work)
 end function
 
-subroutine sluf_update(this, a, droptol, tol, maxits, im)
+subroutine sluf_update(this, a, droptol, tol, maxits, im, min_parallel_work)
     !! Replaces the owned system and discards all cached factors. Omitted
     !! controls reset to defaults, rather than retaining previous settings.
     class(sparse_lu_factorization), intent(inout) :: this
@@ -177,6 +181,9 @@ subroutine sluf_update(this, a, droptol, tol, maxits, im)
         !! Positive budget for backend operator products; default 100.
     integer, intent(in), optional :: im
         !! Restart length in [1, N]; default MIN(N, 50).
+    integer, intent(in), optional :: min_parallel_work
+        !! Nonnegative ILUT level work threshold; default 262144. Zero disables
+        !! the work threshold, but not the minimum width or runtime checks.
 
     this%a = a
     this%lu = msr_matrix()
@@ -187,10 +194,12 @@ subroutine sluf_update(this, a, droptol, tol, maxits, im)
     this%tolerance = sqrt(epsilon(0.0d0))
     this%max_iterations = 100
     this%restart = min(size(a, 1), 50)
+    this%min_parallel_work = default_triangular_parallel_work
     if (present(droptol)) this%drop_tolerance = droptol
     if (present(tol)) this%tolerance = tol
     if (present(maxits)) this%max_iterations = maxits
     if (present(im)) this%restart = im
+    if (present(min_parallel_work)) this%min_parallel_work = min_parallel_work
 end subroutine
 
 pure function sluf_is_factored(this) result(rst)
@@ -248,7 +257,7 @@ subroutine sluf_factor(this, flag)
         if (.not.ieee_is_finite(this%tolerance)) then
             info = LA_INVALID_INPUT_ERROR
         else if (this%tolerance < epsilon(0.0d0) .or. &
-            this%max_iterations < 1 .or. this%restart < 1 .or. &
+            this%max_iterations < 1 .or. this%restart < 1 .or. this%min_parallel_work < 0 .or. &
             this%restart > this%size(1)) then
             info = LA_INVALID_INPUT_ERROR
         else
@@ -317,7 +326,7 @@ subroutine sluf_solve_prepared(this, b, x, flag)
     else
         call pgmres_solve(this%a, this%lu, this%ju, b, solution, &
             im = this%restart, tol = this%tolerance, &
-            maxits = this%max_iterations, flag = info)
+            maxits = this%max_iterations, flag = info, min_parallel_work = this%min_parallel_work)
         if (info == LA_NO_ERROR) x = solution
     end if
     call report_sparse_lu_status(info, flag)

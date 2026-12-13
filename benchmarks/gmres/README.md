@@ -15,12 +15,14 @@ $env:OMP_NUM_THREADS = "1"
 .\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 160 convection 3 200
 .\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 160 convection 100 200 1e-2 1e-6
 .\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 256 chains 20 100
+.\build\gfortran-release-static\benchmarks\gmres\linalg_gmres_benchmark.exe 256 chains 20 100 1.4901161193847656e-8 1e-8 524288
 ```
 
 Arguments are grid edge length (default 80), problem (`diffusion`,
 `convection`, or `chains`; default `diffusion`), GMRES repetitions (default 3), and ILUT
 application repetitions (default 200), ILUT drop tolerance (default
-`sqrt(epsilon)`), and GMRES relative tolerance (default `1e-8`). All systems have
+`sqrt(epsilon)`), GMRES relative tolerance (default `1e-8`), and minimum
+parallel work (default 262144). All systems have
 `grid**2` unknowns. The symmetric shifted diffusion and nonsymmetric
 convection-diffusion-like problems use five-point stencils; `chains` consists
 of `grid` independent tridiagonal blocks of length `grid`, designed to produce
@@ -32,8 +34,9 @@ The program reports ILUT factorization plus adapter/schedule setup separately
 from mean application time, repeated preconditioner construction, and GMRES
 solve times. It also separately measures CSR/factor validation, matrix and factor
 copies, and schedule construction. It compares the reusable operator/preconditioner API with the CSR
-API, which rebuilds its internal adapters and schedule per solve; these paths
-also differ in validation and residual handling. It reports matrix and factor
+API and a prepared `sparse_lu_factorization`; the latter two rebuild their
+internal adapters and schedules per solve. These paths also differ in
+validation and residual handling. It reports matrix and factor
 nonzeros, operator and preconditioner counts, true relative residual and
 relative solution error. It fails on factorization or convergence errors.
 Compare optimized builds using the same machine, compiler, thread count,
@@ -51,10 +54,12 @@ The accompanying synthetic level benchmark isolates triangular substitution:
 .\build\gfortran-release-static\benchmarks\gmres\linalg_level_benchmark.exe 256 256 1 100
 .\build\gfortran-release-static\benchmarks\gmres\linalg_level_benchmark.exe 1024 65 64 100
 .\build\gfortran-release-static\benchmarks\gmres\linalg_level_benchmark.exe 4096 16 8 100 outer
+.\build\gfortran-release-static\benchmarks\gmres\linalg_level_benchmark.exe 256 256 1 100 normal 0
 ```
 
-Its arguments are level width, depth, off-diagonal degree, repetitions, and
-mode (`normal` or `outer`); defaults are `256 256 1 100 normal`. The order is
+Its arguments are level width, depth, off-diagonal degree, repetitions,
+mode (`normal` or `outer`), and minimum parallel work; defaults are
+`256 256 1 100 normal 262144`. The order is
 width times depth. Each row references up to `degree` previous and following
 levels, and the manufactured right-hand side is computed independently of
 the tested solve. Degree zero generates a diagonal factor with one level.
@@ -166,7 +171,7 @@ parallel regions contained multiple threads.
 
 ### Work-aware scheduling
 
-The triangular schedule now caches per-level parallel eligibility. A level must
+The triangular schedule caches per-level parallel eligibility. By default, a level must
 have at least 256 rows and an estimated work of at least 262,144, where the
 estimate is the number of rows plus 16 times the number of strict-lower or
 strict-upper entries in that sweep. This empirical weighting also allows very
@@ -174,11 +179,26 @@ wide diagonal levels to qualify. The count stops once the threshold is met.
 These are hardware-dependent heuristics, not operation counts or guarantees
 that a parallel level will be faster.
 
+Set `min_parallel_work` when constructing `ilu_preconditioner` or
+`sparse_lu_factorization`, or when calling `pgmres_solve`, `pgmres_solver`,
+or the low-level `msr_schedule_arrays`. The option is per instance or call;
+there is no process-wide mutable setting. It must be nonnegative and defaults
+to `default_triangular_parallel_work` (262144). Zero disables the work test,
+but the 256-row minimum and OpenMP runtime checks still apply. Large values
+favor serial levels; `huge(0)` is not an absolute serial guarantee if a level
+exceeds that amount of work. For a single-threaded run set `OMP_NUM_THREADS=1`.
+Invalid values produce `LA_INVALID_INPUT_ERROR` where a status is available;
+constructors without a status and the low-level builder use `error stop`.
+An omitted setting on `sparse_lu_factorization%update` resets it to the default.
+Integrations that construct their own solvers, such as a separate diffeq
+dependency, must expose or pass this option to use a nondefault value.
+
 Schedules created manually without eligibility arrays, or with arrays whose
 size no longer matches the level count, calculate eligibility on demand. A
 schedule, including its eligibility metadata, must be rebuilt if the factor
-structure changes. The added allocatable components change the derived type's
-layout; rebuild clients using this low-level type with the library.
+structure or work threshold changes; modifying the threshold field alone does
+not update cached eligibility. Public procedure signatures and derived-type
+layouts changed; rebuild dependent client code against the updated library.
 
 The solver bypasses parallel regions if the configured maximum thread count
 is one, the thread limit is no greater than the current team size, or the
@@ -240,6 +260,26 @@ team-size guard and 1.07-1.40 ms after it. This is noisy supporting evidence,
 not an isolated speedup estimate.
 All timings are illustrative on this shared machine and need validation on
 the target finite-element workload and other OpenMP implementations.
+
+For an example of tuning, four-thread ABBA runs of the configurable synthetic
+benchmark measured the following means (100 solves per run):
+
+| Width x depth, degree | Threshold | Eligible levels per sweep | Mean solve (ms) |
+| --- | ---: | ---: | ---: |
+| 256 x 256, 1 | 0 | 256 | 16.12-16.13 |
+| 256 x 256, 1 | 262144 | 0 | 0.26 |
+| 1024 x 65, 64 | 262144 | 49 | 8.68-9.65 |
+| 1024 x 65, 64 | `huge(0)` | 0 | 12.78-12.83 |
+
+The maximum solution errors matched at displayed precision. In a separate
+256-chain GMRES ABBA run, threshold 0/default measured 14.99-16.07 /
+1.40-1.83 ms per ILUT application and 20.45-25.55 / 5.40-9.15 ms per reused
+operator solve; the residual and 3-matvec/1-apply counts matched. Timings
+were noisy. The examples demonstrate why neither forcing all eligible levels
+parallel nor effectively serializing them is universally best.
+In a later batch including `sparse_lu_factorization%solve_prepared`, threshold
+0/default measured 21.85-26.30 / 9.40-9.45 ms per solve, with residuals below
+`1.15e-15`.
 
 ## Follow-up investigation
 

@@ -223,6 +223,9 @@ function test_gmres_sparse_adapters() result(rst)
     preconditioner = ilu_preconditioner(factors, upper_rows)
     call preconditioner%apply(rhs, product)
     rst = assert(product, solve_lu(factors, upper_rows, rhs), tol = 1.0d-12) .and. rst
+    preconditioner = ilu_preconditioner(factors, upper_rows, min_parallel_work = 0)
+    call preconditioner%apply(rhs, product)
+    rst = assert(product, solve_lu(factors, upper_rows, rhs), tol = 1.0d-12) .and. rst
     legacy_solution = pgmres_solver(csr, factors, upper_rows, rhs, tol = 1.0d-11)
 
     csr%values = 0.0d0
@@ -943,6 +946,16 @@ function test_csr_solver_validation() result(rst)
     rst = assert(solution, function_solution, tol = 1.0d-12) .and. rst
     rst = norm2(rhs - matmul(csr, solution)) <= 1.0d-12 * norm2(rhs) .and. rst
     rst = assert(rhs, saved_rhs) .and. rst
+    function_solution = pgmres_solver(csr, factors, upper_rows, rhs, tol = 1.0d-12, min_parallel_work = 0)
+    call pgmres_solve(csr, factors, upper_rows, rhs, solution, tol = 1.0d-12, &
+        flag = flag, min_parallel_work = huge(0))
+    rst = flag == LA_NO_ERROR .and. rst
+    rst = assert(solution, function_solution, tol = 1.0d-12) .and. rst
+    call pgmres_solve(csr, factors, upper_rows, rhs, solution, flag = flag, min_parallel_work = -1)
+    rst = flag == LA_INVALID_INPUT_ERROR .and. .not.allocated(solution) .and. rst
+    call pgmres_solve(csr, factors, upper_rows, [0.0d0, 0.0d0, 0.0d0], solution, &
+        flag = flag, min_parallel_work = -1)
+    rst = flag == LA_INVALID_INPUT_ERROR .and. .not.allocated(solution) .and. rst
 
     call pgmres_solve(csr, factors, upper_rows, [0.0d0, 0.0d0, 0.0d0], &
         solution, flag = flag)
@@ -1119,6 +1132,8 @@ subroutine run_csr_solver_error_case(case_name)
     case ('csr_gmres_bad_storage')
         factors%indices(5) = 1
         solution = pgmres_solver(csr, factors, upper_rows, rhs)
+    case ('csr_gmres_bad_work')
+        solution = pgmres_solver(csr, factors, upper_rows, rhs, min_parallel_work = -1)
     case ('operator_gmres_bad_restart')
         op = csr_operator(csr)
         call gmres_solve(op, rhs, solution, im = 0)
@@ -1128,6 +1143,8 @@ subroutine run_csr_solver_error_case(case_name)
     case ('ilu_operator_bad_pointer')
         upper_rows(2) = 100
         preconditioner = ilu_preconditioner(factors, upper_rows)
+    case ('ilu_operator_bad_work')
+        preconditioner = ilu_preconditioner(factors, upper_rows, min_parallel_work = -1)
     end select
 end subroutine
 

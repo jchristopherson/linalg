@@ -18,6 +18,7 @@ module linalg_sparse_kernels
     public :: msr_to_csr_arrays
     public :: ilut_factor_arrays
     public :: triangular_schedule
+    public :: default_triangular_parallel_work
     public :: msr_schedule_arrays
     public :: msr_lu_solve_scheduled
     public :: sparse_lu_factors
@@ -26,7 +27,8 @@ module linalg_sparse_kernels
 
     ! Empirical row and entry weights for amortizing a per-level team.
     integer, parameter :: omp_min_level_rows = 256
-    integer, parameter :: omp_min_level_work = 262144
+    integer, parameter :: default_triangular_parallel_work = 262144
+        !! Default minimum estimated work for a parallel triangular level.
     integer, parameter :: omp_entry_work = 16
 
     type :: triangular_schedule
@@ -44,6 +46,8 @@ module linalg_sparse_kernels
         logical, allocatable, dimension(:) :: fwd_parallel, bwd_parallel
             !! Work-based eligibility derived from the factor structure, with
             !! one entry per level. Leave unallocated for manual schedules.
+        integer :: min_parallel_work = default_triangular_parallel_work
+            !! Threshold used to build eligibility or compute it on demand.
     end type
 
     type :: sparse_lu_factors
@@ -710,7 +714,7 @@ pure subroutine ilut_factor_arrays(n, ac, jc, ic, lfil, droptol, lu_val, &
 end subroutine
 
 ! ------------------------------------------------------------------------------
-pure subroutine msr_schedule_arrays(n, lu_ind, ju, sched)
+pure subroutine msr_schedule_arrays(n, lu_ind, ju, sched, min_parallel_work)
     !! Builds the level sets used by MSR_LU_SOLVE_SCHEDULED from the combined
     !! MSR layout. A row's forward level is one more than the largest level of
     !! its strict-lower columns; its backward level is one more than the largest
@@ -723,10 +727,17 @@ pure subroutine msr_schedule_arrays(n, lu_ind, ju, sched)
         !! Start of the strict upper part of each row.
     type(triangular_schedule), intent(out) :: sched
         !! Level sets for the forward and backward solves.
+    integer, intent(in), optional :: min_parallel_work
+        !! Nonnegative minimum estimated work for parallel levels. Defaults to
+        !! DEFAULT_TRIANGULAR_PARALLEL_WORK; zero disables the work threshold.
 
     integer :: i, k, lev
     integer, allocatable, dimension(:) :: fl, bl
 
+    if (present(min_parallel_work)) then
+        if (min_parallel_work < 0) error stop 'Negative triangular parallel work threshold'
+        sched%min_parallel_work = min_parallel_work
+    end if
     allocate(fl(n), bl(n))
 
     ! Forward levels depend on earlier rows, so scan in ascending order
@@ -752,24 +763,24 @@ pure subroutine msr_schedule_arrays(n, lu_ind, ju, sched)
     allocate(sched%fwd_parallel(size(sched%fwd_ptr)-1), sched%bwd_parallel(size(sched%bwd_ptr)-1))
     do lev = 1, size(sched%fwd_parallel)
         sched%fwd_parallel(lev) = level_has_parallel_work(sched%fwd_ptr(lev), sched%fwd_ptr(lev+1), &
-            sched%fwd_rows, lu_ind, ju, .true.)
+            sched%fwd_rows, lu_ind, ju, .true., sched%min_parallel_work)
     end do
     do lev = 1, size(sched%bwd_parallel)
         sched%bwd_parallel(lev) = level_has_parallel_work(sched%bwd_ptr(lev), sched%bwd_ptr(lev+1), &
-            sched%bwd_rows, lu_ind, ju, .false.)
+            sched%bwd_rows, lu_ind, ju, .false., sched%min_parallel_work)
     end do
 end subroutine
 
 ! ------------------------------------------------------------------------------
-pure logical function level_has_parallel_work(first, last, rows, lu_ind, ju, forward) result(enough)
-    integer, intent(in) :: first, last, rows(:), lu_ind(:), ju(:)
+pure logical function level_has_parallel_work(first, last, rows, lu_ind, ju, forward, min_parallel_work) result(enough)
+    integer, intent(in) :: first, last, rows(:), lu_ind(:), ju(:), min_parallel_work
     logical, intent(in) :: forward
     integer :: p, i, work, row_work
 
     enough = .false.
     work = last - first
     if (work < omp_min_level_rows) return
-    if (work >= omp_min_level_work) then
+    if (work >= min_parallel_work) then
         enough = .true.
         return
     end if
@@ -780,7 +791,8 @@ pure logical function level_has_parallel_work(first, last, rows, lu_ind, ju, for
         else
             row_work = lu_ind(i+1) - ju(i)
         end if
-        if (row_work >= (omp_min_level_work - work + omp_entry_work - 1) / omp_entry_work) then
+        ! Round up without overflowing for thresholds near HUGE(0).
+        if (row_work >= (min_parallel_work - work - 1) / omp_entry_work + 1) then
             enough = .true.
             return
         end if
@@ -814,6 +826,7 @@ subroutine msr_lu_solve_scheduled(n, rhs, sol, lu_val, lu_ind, ju, sched)
     logical :: parallel_enabled, run_parallel, have_fwd_parallel, have_bwd_parallel
     real(real64) :: s
 
+    if (sched%min_parallel_work < 0) error stop 'Negative triangular parallel work threshold'
     parallel_enabled = omp_get_max_threads() > 1 .and. omp_get_thread_limit() > omp_get_num_threads() .and. &
         omp_get_active_level() < omp_get_max_active_levels()
     have_fwd_parallel = .false.
@@ -829,7 +842,7 @@ subroutine msr_lu_solve_scheduled(n, rhs, sol, lu_val, lu_ind, ju, sched)
                 run_parallel = sched%fwd_parallel(l)
             else
                 run_parallel = level_has_parallel_work(sched%fwd_ptr(l), sched%fwd_ptr(l+1), &
-                    sched%fwd_rows, lu_ind, ju, .true.)
+                    sched%fwd_rows, lu_ind, ju, .true., sched%min_parallel_work)
             end if
         end if
         if (run_parallel) then
@@ -863,7 +876,7 @@ subroutine msr_lu_solve_scheduled(n, rhs, sol, lu_val, lu_ind, ju, sched)
                 run_parallel = sched%bwd_parallel(l)
             else
                 run_parallel = level_has_parallel_work(sched%bwd_ptr(l), sched%bwd_ptr(l+1), &
-                    sched%bwd_rows, lu_ind, ju, .false.)
+                    sched%bwd_rows, lu_ind, ju, .false., sched%min_parallel_work)
             end if
         end if
         if (run_parallel) then

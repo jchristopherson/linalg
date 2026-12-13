@@ -1174,7 +1174,7 @@ subroutine msr_gmres_apply(this, x, y)
 end subroutine
 
 ! ------------------------------------------------------------------------------
-function csr_pgmres_solver(a, lu, ju, b, im, tol, maxits, iout) result(x)
+function csr_pgmres_solver(a, lu, ju, b, im, tol, maxits, iout, min_parallel_work) result(x)
     !! Function form of [[pgmres_solve]], retaining the existing API.
     !! Invalid inputs and failure of the true-residual test use ERROR STOP.
     class(csr_matrix), intent(in) :: a
@@ -1194,13 +1194,15 @@ function csr_pgmres_solver(a, lu, ju, b, im, tol, maxits, iout) result(x)
         !! Positive budget for backend operator products; default 100.
     integer, intent(in), optional :: iout
         !! Output unit for iteration logs; nonpositive suppresses logs, default 0.
+    integer, intent(in), optional :: min_parallel_work
+        !! Nonnegative ILUT level work threshold, default 262144.
     real(real64), allocatable :: x(:)
         !! Computed N-element solution of the original system A * X = B.
 
-    call csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout)
+    call csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, min_parallel_work = min_parallel_work)
 end function
 
-subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
+subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag, min_parallel_work)
     !! Solves A * X = B using right-preconditioned restarted GMRES, starting
     !! from zero. The incomplete factors are only a preconditioner; convergence
     !! is checked using the true residual of the original CSR system.
@@ -1223,6 +1225,9 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     real(real64), intent(in), optional :: tol
         !! Finite relative residual tolerance, at least machine epsilon;
         !! default SQRT(EPSILON). Success requires NORM2(B-A*X) <= TOL*NORM2(B).
+    integer, intent(in), optional :: min_parallel_work
+        !! Nonnegative ILUT level work threshold, default 262144. Zero disables
+        !! the work threshold, but not the minimum width or runtime checks.
     integer, intent(out), optional :: flag
         !! LA_NO_ERROR on success; LA_CONVERGENCE_ERROR if iteration or the
         !! true-residual check fails. Invalid dimensions return
@@ -1280,6 +1285,9 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     else if (.not.all(ieee_is_finite(b))) then
         ierr = LA_INVALID_INPUT_ERROR
     end if
+    if (present(min_parallel_work)) then
+        if (ierr == LA_NO_ERROR .and. min_parallel_work < 0) ierr = LA_INVALID_INPUT_ERROR
+    end if
     if (ierr == LA_NO_ERROR) ierr = validate_csr_storage(a)
     if (ierr == LA_NO_ERROR) ierr = validate_msr_lu(lu, ju)
     if (ierr /= LA_NO_ERROR) then
@@ -1308,7 +1316,7 @@ subroutine csr_pgmres_solve(a, lu, ju, b, x, im, tol, maxits, iout, flag)
     pre%n = n
     pre%factors = lu
     pre%upper_rows = ju
-    call msr_schedule_arrays(n, lu%indices, ju, pre%sched)
+    call msr_schedule_arrays(n, lu%indices, ju, pre%sched, min_parallel_work)
     matvecs = 0
     pre_applies = 0
     call gmres_restarted(amat, b, x, eps * norm2(b), krylov, mit, .false., &

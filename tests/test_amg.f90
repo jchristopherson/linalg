@@ -4,12 +4,13 @@ program test_amg
     !! Test coarse solves, invalid matrices, multilevel GMRES, and concurrency.
     use iso_fortran_env, only : real64
     use omp_lib, only : omp_get_max_threads, omp_set_num_threads
-    use linalg_sparse, only : csr_matrix, create_empty_csr_matrix
+    use linalg_sparse, only : csr_matrix, create_empty_csr_matrix, dense_to_csr
     use linalg_iterative_solvers, only : csr_operator, gmres_solve, &
         iterative_solver_info
-    use linalg_amg, only : amg_preconditioner, amg_setup
+    use linalg_amg, only : amg_preconditioner, amg_setup, elasticity_amg_setup
     use linalg_errors, only : LA_NO_ERROR, LA_POSITIVE_DEFINITE_ERROR, &
-        LA_MATRIX_NOT_SQUARE_ERROR
+        LA_MATRIX_NOT_SQUARE_ERROR, LA_INVALID_INPUT_ERROR, &
+        LA_MATRIX_DIMENSION_ERROR
     implicit none
     type(csr_matrix) :: a
     type(csr_operator) :: op
@@ -147,10 +148,221 @@ program test_amg
     deallocate(x)
     !$omp end parallel
     if (errors /= 0) error stop 'Concurrent AMG applications differ'
+    call test_elasticity(2, 12, .false.)
+    call test_elasticity(3, 5, .false.)
+    call test_elasticity(3, 5, .true.)
     print *, 'AMG passed; levels, matvecs, maximum threads:', &
         pre%level_count(), info%matvecs, omp_get_max_threads()
 
 contains
+    ! --------------------------------------------------------------------------
+    subroutine test_elasticity(dim, width, retain_constraints)
+        !! Check both elasticity setup forms on a constrained spring lattice.
+        integer, intent(in) :: dim
+            !! Spatial dimension, either two or three.
+        integer, intent(in) :: width
+            !! Nodes per spatial dimension.
+        logical, intent(in) :: retain_constraints
+            !! Retain constrained components as identity rows when true.
+        type(csr_matrix) :: stiffness
+        type(csr_operator) :: stiffness_op
+        type(amg_preconditioner) :: elastic
+        type(iterative_solver_info) :: details
+        integer, allocatable, dimension(:,:) :: equation
+        integer, allocatable, dimension(:) :: node_ids, component_ids
+        logical, allocatable, dimension(:,:) :: fixed
+        real(real64), allocatable, dimension(:,:) :: dense, coords, modes
+        real(real64), allocatable, dimension(:) :: solution, rhs, expected, &
+            full_action, reduced_action
+        real(real64) :: direction(3), coefficient, length
+        integer :: nodes_count, n, node, other, ix, iy, iz, dx, dy, dz, &
+            jx, jy, jz, c, e, r, s, status, test_case, offset
+
+        nodes_count = width**dim
+        offset = 1000
+        allocate(equation(dim,nodes_count), fixed(dim,nodes_count), &
+            coords(dim,nodes_count+offset))
+        equation = 0
+        fixed = .false.
+        coords = 0.0d0
+        n = 0
+        do node = 1, nodes_count
+            ix = mod(node-1,width)
+            iy = mod((node-1)/width,width)
+            iz = (node-1)/(width*width)
+            coords(1,node+offset) = real(ix,real64)
+            coords(2,node+offset) = real(iy,real64)
+            if (dim == 3) coords(3,node+offset) = real(iz,real64)
+            do c = 1, dim
+                fixed(c,node) = ix == 0 .or. (ix == 1 .and. iy == 0 .and. &
+                    iz == 0 .and. c == 1)
+                if (fixed(c,node) .and. .not.retain_constraints) cycle
+                n = n + 1
+                equation(c,node) = n
+            end do
+        end do
+        where (equation > 0) equation = n+1-equation
+        allocate(dense(n,n), node_ids(n), component_ids(n), &
+            modes(n,3*(dim-1)+1), expected(n), rhs(n), &
+            full_action(n), reduced_action(n))
+        dense = 0.0d0
+        modes = 0.0d0
+        do node = 1, nodes_count
+            do c = 1, dim
+                r = equation(c,node)
+                if (r == 0) cycle
+                node_ids(r) = node+offset
+                component_ids(r) = c
+                if (.not.fixed(c,node)) modes(r,c) = 1.0d0
+                if (fixed(c,node)) then
+                    dense(r,r) = 1.0d0
+                else if (dim == 2) then
+                    if (c == 1) modes(r,3) = -coords(2,node+offset)
+                    if (c == 2) modes(r,3) = coords(1,node+offset)
+                else
+                    if (c == 1) then
+                        modes(r,5) = coords(3,node+offset)
+                        modes(r,6) = -coords(2,node+offset)
+                    else if (c == 2) then
+                        modes(r,4) = -coords(3,node+offset)
+                        modes(r,6) = coords(1,node+offset)
+                    else
+                        modes(r,4) = coords(2,node+offset)
+                        modes(r,5) = -coords(1,node+offset)
+                    end if
+                end if
+                expected(r) = sin(0.13d0*real(r,real64)) + &
+                    0.2d0*cos(0.03d0*real(r,real64))
+            end do
+        end do
+        ! A duplicate candidate exercises rank-deficient local bases.
+        modes(:,size(modes,2)) = modes(:,1)
+        ! Central-force edges and diagonals preserve rigid-body motions.
+        do node = 1, nodes_count
+            ix = mod(node-1,width)
+            iy = mod((node-1)/width,width)
+            iz = (node-1)/(width*width)
+            do dz = -1, 1
+                if (dim == 2 .and. dz /= 0) cycle
+                do dy = -1, 1
+                    do dx = -1, 1
+                        jx = ix+dx
+                        jy = iy+dy
+                        jz = iz+dz
+                        if (jx < 0 .or. jx >= width .or. &
+                            jy < 0 .or. jy >= width .or. &
+                            jz < 0 .or. (dim == 3 .and. jz >= width)) cycle
+                        other = 1+jx+width*jy+width*width*jz
+                        if (other <= node) cycle
+                        direction = [real(dx,real64), real(dy,real64), &
+                            real(dz,real64)]
+                        length = norm2(direction)
+                        direction = direction/length
+                        do c = 1, dim
+                            do e = 1, dim
+                                coefficient = direction(c)*direction(e)
+                                r = equation(c,node)
+                                s = equation(e,node)
+                                if (fixed(c,node)) r = 0
+                                if (fixed(e,node)) s = 0
+                                if (r > 0 .and. s > 0) &
+                                    dense(r,s) = dense(r,s)+coefficient
+                                r = equation(c,other)
+                                s = equation(e,other)
+                                if (fixed(c,other)) r = 0
+                                if (fixed(e,other)) s = 0
+                                if (r > 0 .and. s > 0) &
+                                    dense(r,s) = dense(r,s)+coefficient
+                                r = equation(c,node)
+                                s = equation(e,other)
+                                if (fixed(c,node)) r = 0
+                                if (fixed(e,other)) s = 0
+                                if (r > 0 .and. s > 0) &
+                                    dense(r,s) = dense(r,s)-coefficient
+                                r = equation(c,other)
+                                s = equation(e,node)
+                                if (fixed(c,other)) r = 0
+                                if (fixed(e,node)) s = 0
+                                if (r > 0 .and. s > 0) &
+                                    dense(r,s) = dense(r,s)-coefficient
+                            end do
+                        end do
+                    end do
+                end do
+            end do
+        end do
+        stiffness = dense_to_csr(dense)
+        stiffness_op = csr_operator(stiffness)
+        call stiffness_op%apply(expected, rhs)
+        do test_case = 1, 2
+            if (test_case == 1) then
+                call elasticity_amg_setup(stiffness, elastic, status, &
+                    node_ids, coordinates=coords, components=component_ids)
+            else
+                call elasticity_amg_setup(stiffness, elastic, status, &
+                    node_ids, candidates=modes)
+            end if
+            if (status /= LA_NO_ERROR .or. elastic%level_count() < 2) then
+                print *, 'Elasticity AMG status, dimension, case, retained:', &
+                    status, dim, test_case, retain_constraints
+                error stop 'Elasticity AMG setup failed'
+            end if
+            call gmres_solve(stiffness_op, rhs, solution, &
+                preconditioner=elastic, tol=1.0d-9, maxits=300, &
+                flag=status, info=details)
+            if (status /= LA_NO_ERROR .or. .not.details%converged) then
+                print *, 'Elasticity solve status, dimension:', status, dim
+                error stop 'Elasticity AMG solve failed'
+            end if
+            if (norm2(solution-expected)/norm2(expected) > 1.0d-6) &
+                error stop 'Elasticity AMG solution is inaccurate'
+        end do
+        call elastic%apply(rhs, full_action)
+        call elastic%apply(expected, reduced_action)
+        if (dot_product(rhs,full_action) <= 0.0d0) &
+            error stop 'Elasticity AMG action is not positive'
+        if (abs(dot_product(expected,full_action) - &
+            dot_product(rhs,reduced_action)) > &
+            1.0d-10*norm2(rhs)*norm2(reduced_action)) &
+            error stop 'Elasticity AMG action is not symmetric'
+        call elasticity_amg_setup(stiffness, elastic, status, node_ids, &
+            candidates=modes(:,1:dim))
+        if (status /= LA_NO_ERROR) &
+            error stop 'Translation-only elasticity AMG setup failed'
+        call elastic%apply(rhs, reduced_action)
+        if (norm2(full_action-reduced_action) <= 1.0d-8*norm2(full_action)) &
+            error stop 'Elasticity AMG ignored supplied candidates'
+        call elasticity_amg_setup(stiffness, elastic, status, node_ids, &
+            coordinates=coords, components=component_ids, candidates=modes)
+        if (status /= LA_INVALID_INPUT_ERROR .or. elastic%size(1) /= 0) &
+            error stop 'Elasticity AMG accepted conflicting inputs'
+        call elasticity_amg_setup(stiffness, elastic, status, node_ids(:n-1), &
+            candidates=modes)
+        if (status /= LA_MATRIX_DIMENSION_ERROR) &
+            error stop 'Elasticity AMG accepted an invalid node mapping'
+        c = component_ids(1)
+        component_ids(1) = dim+1
+        call elasticity_amg_setup(stiffness, elastic, status, node_ids, &
+            coordinates=coords, components=component_ids)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'Elasticity AMG accepted an invalid component'
+        component_ids(1) = c
+        do r = 1, n-1
+            if (node_ids(r) == node_ids(r+1)) exit
+        end do
+        if (r >= n) error stop 'Elasticity test has no multi-component node'
+        component_ids(r) = component_ids(r+1)
+        call elasticity_amg_setup(stiffness, elastic, status, node_ids, &
+            coordinates=coords, components=component_ids)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'Elasticity AMG accepted a duplicate component'
+        modes = 0.0d0
+        call elasticity_amg_setup(stiffness, elastic, status, node_ids, &
+            candidates=modes)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'Elasticity AMG accepted zero candidate vectors'
+    end subroutine
+
     ! --------------------------------------------------------------------------
     subroutine add(column, value)
         !! Append an entry to the current CSR row.

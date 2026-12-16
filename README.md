@@ -334,11 +334,11 @@ call gmres_solve(op, rhs, solution, preconditioner=amg, &
 if (status /= LA_NO_ERROR) error stop "GMRES failed"
 ```
 
-The initial implementation targets scalar diffusion-like problems. Symmetry
-and positive definiteness are required but not fully checked; positive
-diagonals and a successful coarse Cholesky factorization do not prove them.
-It does not yet support elasticity near-nullspace vectors, singular systems,
-adaptive cycles, or GPU execution. Setup returns a nonzero status on invalid
+`amg_setup` targets scalar diffusion-like problems. Symmetry and positive
+definiteness are required but not fully checked; positive diagonals and a
+successful coarse Cholesky factorization do not prove them. Neither AMG setup
+supports singular systems, adaptive cycles, or GPU execution. Setup returns
+a nonzero status on invalid
 storage, failure to coarsen, a nonpositive diagonal or coarse Cholesky failure,
 or a 32-bit sparse product capacity check. The product capacity check is
 conservative and can reject a product that might fit. The hierarchy owns its
@@ -357,6 +357,64 @@ oversubscription. Concurrent calls from non-OpenMP threads can also create
 independent teams, so applications should set suitable runtime limits.
 The [AMG benchmark](benchmarks/gmres/README.md#3d-finite-element-amg-benchmark)
 compares AMG and ILUT on a 3D diffusion problem.
+
+#### Elasticity-aware AMG
+
+`elasticity_amg_setup` is an alternative setup for the same reusable
+`amg_preconditioner` type. It aggregates connected nodes, constructs a local
+basis from rigid-body or caller-supplied near-nullspace modes, smooths that
+basis, and builds Galerkin coarse operators. For an SPD elasticity matrix:
+
+```fortran
+type(amg_preconditioner) :: amg
+type(csr_operator) :: op
+integer :: status
+real(real64), allocatable :: solution(:)
+
+! node_of_row and component_of_row have one entry per matrix equation.
+! coordinates has shape (2, number_of_nodes) or (3, number_of_nodes).
+op = csr_operator(coefficients)
+call elasticity_amg_setup(coefficients, amg, status, node_of_row, &
+    coordinates=coordinates, components=component_of_row)
+if (status /= LA_NO_ERROR) error stop "Elasticity AMG setup failed"
+call gmres_solve(op, rhs, solution, preconditioner=amg, &
+    tol=1.0d-8, flag=status)
+if (status /= LA_NO_ERROR) error stop "GMRES failed"
+```
+
+`node_of_row` contains positive coordinate-column indices in matrix row order;
+they need not be consecutive. `component_of_row` contains 1 through the
+coordinate dimension and may not repeat within a node. Rows can be in any
+order, and nodes can have only some components after constraint elimination.
+Coordinates must be finite and are in a consistent Cartesian coordinate system;
+the setup constructs two translations and one rotation in 2D, or three of
+each in 3D. Isolated diagonal equations, including symmetric identity
+constraint rows, are left to the smoother rather than included in the coarse
+space. Other constraint representations are not detected; provide suitable
+explicit candidates when necessary.
+
+Alternatively, omit `coordinates` and `components`, and supply
+`candidates=near_nullspace`, an `N`-by-`m` finite array with `1 <= m <= N`
+and at least one nonzero entry. This form also accommodates nonstandard unknown ordering,
+partial nodes, and application-specific modes. Each row still needs its node
+index. Zero and locally dependent candidate columns are permitted, and local
+bases are rank-reduced. Exactly one input form must be supplied.
+
+The matrix, including any shift used for modal analysis, must be SPD. A
+free-body stiffness matrix is singular and is not supported directly.
+Positive diagonals and a successful coarse Cholesky factorization do not
+establish SPD; callers must enforce the requirement. In particular, an
+interior spectral shift can produce an indefinite matrix, for which this
+preconditioner is not appropriate. The setup reports invalid input, dimension
+errors, coarsening failure, and numerical or capacity errors through `status`;
+the output is uninitialized on failure.
+
+This is a fixed approximate inverse for `gmres_solve`, not a complete linear
+solver or a direct replacement for the solver required by shift-invert ARPACK.
+To use it there, a prepared solver must run a sufficiently accurate inner
+iterative solve and propagate failures. Setup and hierarchy storage can be
+substantial; nodal aggregation is heuristic and depends on row ordering.
+Measure setup time, memory, and convergence for the target mesh and material.
 
 Callbacks must remain fixed linear maps and must handle their own failures:
 `linear_operator%apply` has no status argument. The wrapper rejects nonfinite

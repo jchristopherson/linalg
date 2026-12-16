@@ -33,3 +33,8 @@ auto-tests = false
 name = "linalg_test"
 source-dir = "tests"
 main = "linalg_test.f90"
+
+[[test]]
+name = "amg_test"
+source-dir = "tests"
+main = "test_amg.f90"

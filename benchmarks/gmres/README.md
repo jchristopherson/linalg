@@ -1,5 +1,52 @@
 # Sparse GMRES benchmark
 
+## 3D finite-element AMG benchmark
+
+`linalg_amg_benchmark` assembles the interior of a uniform-grid trilinear
+hexahedral finite-element diffusion operator with homogeneous Dirichlet
+boundaries. It compares fixed smoothed-aggregation AMG and ILUT with the same
+right-preconditioned GMRES tolerance, manufactured solution, and initial
+guess. It prints setup and solve times, matvec and preconditioner counts,
+verified true residual, solution error, hierarchy/factor nonzeros, and
+estimated persistent array payload.
+
+```powershell
+$env:OMP_NUM_THREADS = "4"
+$env:OMP_MAX_ACTIVE_LEVELS = "1"
+$env:OPENBLAS_NUM_THREADS = "1"
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 32 both
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 81 both
+```
+
+The arguments are the number of interior grid points per axis (default 32)
+and `amg`, `ilut`, or `both` (default `both`). Grid 81 has 531,441 unknowns.
+The benchmark checks convergence but does not measure peak memory. The reported
+AMG storage includes interpolation; ILUT storage includes the factor arrays
+and upper-row pointers. Both exclude allocation metadata, setup temporaries,
+and per-solve workspace. The ILUT adapter also owns a copy of the factors and
+schedule data, which are excluded from its reported factor-array storage.
+Use repeated,
+controlled runs and representative application matrices before drawing
+performance conclusions. Setup currently uses serial sparse products and
+greedy aggregation. Runtime, memory, and convergence can change substantially
+with coefficients, matrix ordering, and hardware.
+
+On one Windows/gfortran 16.1 Release run with four OpenMP threads,
+`OMP_DYNAMIC=FALSE`, `OMP_MAX_ACTIVE_LEVELS=1`, and one OpenBLAS thread,
+grid 81 produced the following illustrative results:
+
+| Method | Setup (s) | Solve (s) | Matvecs / applies | True relative residual |
+| --- | ---: | ---: | ---: | ---: |
+| AMG | 13.07 | 1.04 | 13 / 11 | `6.42e-9` |
+| ILUT | 21.01 | 3.64 | 36 / 33 | `8.60e-9` |
+
+AMG reported 940,931,260 persistent hierarchy-array bytes and ILUT reported
+275,048,448 factor-array bytes. These figures have the exclusions described
+above and are not peak-memory measurements. AMG was released before the ILUT
+measurement. This single synthetic run is not a scaling or speedup guarantee.
+
+## Existing sparse GMRES benchmark
+
 Build an optimized version with `BUILD_LINALG_BENCHMARKS=ON`, for example:
 
 ```powershell

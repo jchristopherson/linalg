@@ -249,6 +249,50 @@ direct binding calls use `error stop`. Default-constructed adapters have size
 zero until initialized. Changing or releasing source arrays after construction
 does not change the adapters.
 
+### Algebraic multigrid preconditioning
+
+`amg_setup` prepares a fixed smoothed-aggregation V-cycle from an assembled
+scalar SPD CSR matrix. For example, with `coefficients` and `rhs` already set:
+
+```fortran
+type(csr_operator) :: op
+type(amg_preconditioner) :: amg
+type(iterative_solver_info) :: info
+integer :: status
+real(real64), allocatable :: solution(:)
+
+op = csr_operator(coefficients)
+call amg_setup(coefficients, amg, status)
+if (status /= LA_NO_ERROR) error stop "AMG setup failed"
+call gmres_solve(op, rhs, solution, preconditioner=amg, &
+    tol=1.0d-8, flag=status, info=info)
+if (status /= LA_NO_ERROR) error stop "GMRES failed"
+```
+
+The initial implementation targets scalar diffusion-like problems. Symmetry
+and positive definiteness are required but not fully checked; positive
+diagonals and a successful coarse Cholesky factorization do not prove them.
+It does not yet support elasticity near-nullspace vectors, singular systems,
+adaptive cycles, or GPU execution. Setup returns a nonzero status on invalid
+storage, failure to coarsen, a nonpositive diagonal or coarse Cholesky failure,
+or a 32-bit sparse product capacity check. The product capacity check is
+conservative and can reject a product that might fit. The hierarchy owns its
+data; rebuild it when coefficients change unless the application validates
+that reuse remains effective. `level_count()` and `operator_nonzeros()`
+report the number of levels and the sum of stored level-matrix entries
+(excluding interpolation matrices and workspace). `storage_bytes()` estimates
+the persistent hierarchy array payload, including interpolation, but excludes
+allocation metadata, setup temporaries, and per-application workspace.
+
+AMG sparse products choose at most one thread per 50,000 stored entries, up
+to the OpenMP runtime limits, and do not create nested teams when called inside
+an active parallel region. Setup and coarse solves are not fully parallelized.
+If linked BLAS also uses threads, configure its thread count to avoid
+oversubscription. Concurrent calls from non-OpenMP threads can also create
+independent teams, so applications should set suitable runtime limits.
+The [AMG benchmark](benchmarks/gmres/README.md#3d-finite-element-amg-benchmark)
+compares AMG and ILUT on a 3D diffusion problem.
+
 Callbacks must remain fixed linear maps and must handle their own failures:
 `linear_operator%apply` has no status argument. The wrapper rejects nonfinite
 callback inputs and outputs, checks workspace slices for bounds and overlap,

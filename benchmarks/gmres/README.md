@@ -45,6 +45,28 @@ AMG reported 940,931,260 persistent hierarchy-array bytes and ILUT reported
 above and are not peak-memory measurements. AMG was released before the ILUT
 measurement. This single synthetic run is not a scaling or speedup guarantee.
 
+### Sparse direct comparison
+
+The same executable also accepts `chol` or `lu`, followed by `natural` or
+`rcm` (default `rcm`), for the reusable sparse direct solver:
+
+```powershell
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 chol rcm
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 lu rcm
+```
+
+It reports analysis, factorization, and solve-with-refinement times, factor
+nonzeros, true residual, and solution error. Cholesky counts only L; LU counts
+L and U including the unit L diagonal. Analysis builds the Cholesky symbolic
+pattern, while LU discovers numerical fill during factorization. These scalar
+algorithms can consume far more memory than the input matrix on 3D grids:
+start small and inspect factor fill before increasing the grid. In particular,
+do not assume that the 81-grid iterative benchmark fits for direct solves.
+The benchmark does not measure peak memory.
+For example, one 20-grid run (8,000 equations, 149,512 input entries) with
+RCM produced 4,842,560 Cholesky L entries and 9,685,120 LU entries. This
+illustrates fill for this particular matrix, not a general memory estimate.
+
 ## Existing sparse GMRES benchmark
 
 Build an optimized version with `BUILD_LINALG_BENCHMARKS=ON`, for example:

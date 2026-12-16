@@ -38,3 +38,8 @@ main = "linalg_test.f90"
 name = "amg_test"
 source-dir = "tests"
 main = "test_amg.f90"
+
+[[test]]
+name = "sparse_direct_test"
+source-dir = "tests"
+main = "test_sparse_direct.f90"

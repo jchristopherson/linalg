@@ -175,6 +175,65 @@ and OpenMP runtime checks. Negative values are invalid. Updating a
 `sparse_lu_factorization` resets an omitted setting to the default. Tune only
 after measuring the target workload; see the benchmark documentation below.
 
+### Reusable sparse direct solves
+
+`sparse_direct_solver` provides separate analysis, numerical factorization,
+and solve phases. It supports general pivoted sparse LU and sparse Cholesky
+for symmetric positive-definite matrices:
+
+```fortran
+type(sparse_direct_solver) :: direct
+real(real64), allocatable :: solution(:)
+integer :: status
+
+call direct%analyze(coefficients, status, ordering="rcm", &
+    matrix_type="positive_definite")
+if (status /= LA_NO_ERROR) error stop "Direct analysis failed"
+call direct%factor(coefficients, status)
+if (status /= LA_NO_ERROR) error stop "Direct factorization failed"
+allocate(solution(size(rhs)))
+call direct%solve(rhs, solution, status)
+if (status /= LA_NO_ERROR) error stop "Direct solve failed"
+```
+
+`matrix_type` is `"general"` by default, or `"positive_definite"` for
+Cholesky. SPD input must have a symmetric stored pattern and matching values
+within approximately 100 machine epsilons relative to each entry; numerical
+factorization rejects nonpositive pivots. `ordering` is `"natural"` by
+default or `"rcm"` for reverse Cuthill-McKee on the undirected structure.
+RCM is a bandwidth heuristic and does not guarantee less fill. LU accepts a
+`pivot_threshold` in `(0,1]`, default 1; it is not applicable to Cholesky.
+`refinement_steps` is nonnegative and defaults to one. The solver owns its
+data, and `factor_nonzeros()` reports L entries for Cholesky or L plus U
+entries for LU, including stored unit L diagonals.
+
+For changed coefficients, call `factor` again with **exactly the same CSR
+row pointers and column order**. Cholesky reuses its symbolic factor pattern;
+LU reuses the ordering but repeats numerical pivoting and fill discovery.
+A failed factorization invalidates numerical factors while retaining the
+analysis. A failed analysis clears the previous state. `solve` needs
+caller-allocated, nonoverlapping vectors and returns a status; it fills the
+output with NaNs on failure. Prepared solves use call-local workspace and
+may run concurrently.
+
+The one-shot `sparse_direct_solve` uses the general LU path with natural
+ordering, one refinement step, and its existing `droptol` pivot-threshold
+argument. Singular matrices retain the legacy NaN result. The separately
+named `sparse_lu_factorization` remains the ILUT-GMRES iterative solver.
+
+These are native **scalar** sparse factorizations, not supernodal or
+multifrontal PARDISO equivalents. Fill and peak memory can be very large for
+3D problems; neither 500,000-equation performance nor GPU support is
+established. Ordering, factor nonzeros, and total memory must be measured for
+the application. Matrix permutation, coefficient preparation, and residual
+work use guarded OpenMP; factorization and triangular solves are serial.
+OpenMP runtime settings
+control the thread limit, nested teams are avoided, and separately threaded
+BLAS or concurrent application threads may need their own limits.
+Some internal sparse allocations use the Fortran runtime's default allocation
+failure behavior, so extremely large factorizations may terminate rather than
+return a recoverable status.
+
 ## Matrix-Free Iterative Solves
 `gmres_solve` runs a native restarted GMRES with right preconditioning. It accepts
 any real `linear_operator` implementing read-only `size(this, dim)` and

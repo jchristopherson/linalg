@@ -6,7 +6,8 @@ program linalg_amg_benchmark
     use omp_lib, only : omp_get_max_threads, omp_get_wtime
     use linalg, only : csr_matrix, csr_operator, amg_preconditioner, &
         ilu_preconditioner, msr_matrix, iterative_solver_info, &
-        create_empty_csr_matrix, amg_setup, lu_factor, gmres_solve, size
+        sparse_direct_solver, create_empty_csr_matrix, amg_setup, lu_factor, &
+        gmres_solve, size
     use linalg_errors, only : LA_NO_ERROR
     implicit none
     type(csr_matrix) :: a
@@ -14,29 +15,35 @@ program linalg_amg_benchmark
     type(ilu_preconditioner) :: ilu
     type(msr_matrix) :: factors
     type(iterative_solver_info) :: info
+    type(sparse_direct_solver) :: direct
     integer, allocatable, dimension(:) :: ju
-    real(real64), allocatable, dimension(:) :: exact, rhs, x
+    real(real64), allocatable, dimension(:) :: exact, rhs, x, residual
     integer :: grid, n, nnz, i, j, k, dx, dy, dz, row, col, p, flag
     integer :: manhattan
-    real(real64) :: t0, setup_time, solve_time, pi
-    character(len=32) :: arg, mode
+    real(real64) :: t0, setup_time, solve_time, pi, analysis_time
+    character(len=32) :: arg, mode, ordering, matrix_type
 
     grid = 32
     mode = 'both'
-    if (command_argument_count() > 2) &
-        error stop 'Usage: linalg_amg_benchmark [grid] [amg|ilut|both]'
+    ordering = 'rcm'
+    if (command_argument_count() > 3) &
+        error stop 'Usage: benchmark [grid] [amg|ilut|both|lu|chol] [ordering]'
     if (command_argument_count() >= 1) then
         call get_command_argument(1, arg)
         read(arg, *, iostat=flag) grid
         if (flag /= 0) error stop 'Invalid grid size'
     end if
     if (command_argument_count() >= 2) call get_command_argument(2, mode)
+    if (command_argument_count() >= 3) call get_command_argument(3, ordering)
     if (grid < 2) error stop 'Grid size must be at least two'
     if (int(grid,int64) > (int(huge(n),int64)/21) / &
         int(grid,int64) / int(grid,int64)) &
         error stop 'Grid size is outside CSR index capacity'
-    if (mode /= 'amg' .and. mode /= 'ilut' .and. mode /= 'both') &
-        error stop 'Mode must be amg, ilut, or both'
+    if (mode /= 'amg' .and. mode /= 'ilut' .and. mode /= 'both' .and. &
+        mode /= 'lu' .and. mode /= 'chol') &
+        error stop 'Mode must be amg, ilut, both, lu, or chol'
+    if (ordering /= 'natural' .and. ordering /= 'rcm') &
+        error stop 'Ordering must be natural or rcm'
     n = grid**3
     nnz = 0
     do k = 1, grid
@@ -133,6 +140,43 @@ program linalg_amg_benchmark
             size(factors%values,kind=int64)*(storage_size(0.0d0)/8) + &
             (size(factors%indices,kind=int64)+size(ju,kind=int64))* &
             (storage_size(0)/8)
+    end if
+    if (mode == 'lu' .or. mode == 'chol') then
+        matrix_type = 'general'
+        if (mode == 'chol') matrix_type = 'positive_definite'
+        t0 = omp_get_wtime()
+        call direct%analyze(a, flag, ordering=trim(ordering), &
+            matrix_type=trim(matrix_type))
+        analysis_time = omp_get_wtime()-t0
+        if (flag /= LA_NO_ERROR) then
+            print *, 'Direct analysis status:', flag
+            error stop 'Direct analysis failed'
+        end if
+        t0 = omp_get_wtime()
+        call direct%factor(a, flag)
+        setup_time = omp_get_wtime()-t0
+        if (flag /= LA_NO_ERROR) then
+            print *, 'Direct factorization status:', flag
+            error stop 'Direct factorization failed'
+        end if
+        allocate(x(n), residual(n))
+        t0 = omp_get_wtime()
+        call direct%solve(rhs, x, flag)
+        solve_time = omp_get_wtime()-t0
+        if (flag /= LA_NO_ERROR) error stop 'Direct solve failed'
+        call op%apply(x, residual)
+        residual = rhs-residual
+        write(*,'(a,a,a,a)') 'direct method: ', trim(mode), &
+            ', ordering: ', trim(ordering)
+        write(*,'(a,es12.4,a,es12.4,a,es12.4)') &
+            'analysis (s): ', analysis_time, ', factor (s): ', setup_time, &
+            ', solve with refinement (s): ', solve_time
+        write(*,'(a,i0,a,es12.4,a,es12.4)') &
+            'factor nnz: ', direct%factor_nonzeros(), &
+            ', true relative residual: ', norm2(residual)/norm2(rhs), &
+            ', relative error: ', norm2(x-exact)/norm2(exact)
+        if (norm2(residual)/norm2(rhs) > 1.0d-8) &
+            error stop 'Direct solve residual is too large'
     end if
 
 contains

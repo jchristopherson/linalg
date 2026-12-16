@@ -2,7 +2,9 @@
 ! SPDX-License-Identifier: MIT
 module linalg_sparse
     !! Provides sparse matrix types, conversions, arithmetic, and iterative or direct solvers.
-    use iso_fortran_env, only : real64
+    use iso_fortran_env, only : real64, int64
+    use omp_lib, only : omp_in_parallel, omp_get_max_threads, &
+        omp_get_thread_limit
     use blas
     use linalg_errors
     use linalg_gmres, only : gmres_restarted
@@ -42,6 +44,7 @@ module linalg_sparse
     public :: assignment(=)
     public :: transpose
     public :: sparse_direct_solve
+    public :: sparse_direct_solver
     public :: pgmres_solver
     public :: pgmres_solve
     public :: validate_csr_storage
@@ -63,6 +66,41 @@ type :: csr_matrix
 contains
     procedure, public :: get => csr_get_element
     procedure, public :: extract_diagonal => csr_extract_diagonal
+end type
+
+! ------------------------------------------------------------------------------
+type :: sparse_direct_solver
+    !! Reusable sparse LU or Cholesky solver with separate setup phases.
+    private
+    type(csr_matrix) :: original
+        !! Original pattern and the coefficients of the current factors.
+    type(csr_matrix) :: ordered
+        !! Symmetrically permuted pattern and numerical coefficients.
+    type(sparse_lu_factors) :: factors
+        !! Pivoted numerical LU factors of the permuted matrix.
+    integer, allocatable, dimension(:) :: chol_parent, chol_ptr, chol_rows
+        !! Cholesky elimination tree and symbolic lower-factor pattern.
+    real(real64), allocatable, dimension(:) :: chol_values
+        !! Numerical lower Cholesky factor in compressed-column order.
+    integer, allocatable, dimension(:) :: permutation, source_index
+        !! New-to-original unknown mapping and original entry positions.
+    real(real64) :: pivot_threshold = 1.0d0
+        !! Threshold partial pivoting parameter.
+    integer :: refinement_steps = 1
+        !! Number of correction solves performed after the initial solve.
+    logical :: analyzed = .false.
+        !! The ordering and entry mapping have been constructed.
+    logical :: factored = .false.
+        !! The current numerical factors are usable.
+    logical :: positive_definite = .false.
+        !! Select Cholesky rather than general pivoted LU.
+contains
+    procedure :: analyze => direct_analyze
+    procedure :: factor => direct_factor
+    procedure :: solve => direct_solve
+    procedure :: is_analyzed => direct_is_analyzed
+    procedure :: is_factored => direct_is_factored
+    procedure :: factor_nonzeros => direct_factor_nonzeros
 end type
 
 ! ------------------------------------------------------------------------------
@@ -783,6 +821,694 @@ pure function validate_msr_lu(lu, ju) result(flag)
     flag = LA_NO_ERROR
 end function
 
+subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
+    refinement_steps, matrix_type)
+    !! Analyze a CSR pattern and cache a symmetric permutation. The optional
+    !! RCM ordering is a bandwidth heuristic, not a fill or memory guarantee.
+    !! Cholesky analysis additionally builds the symbolic lower-factor pattern.
+    !! Failure clears the previous analysis and numerical factors.
+    class(sparse_direct_solver), intent(inout) :: this
+        !! Solver to initialize.
+    class(csr_matrix), intent(in) :: a
+        !! Nonempty, finite square CSR matrix with unique row entries.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR, a CSR validation status, LA_MATRIX_NOT_SQUARE_ERROR,
+        !! LA_MATRIX_FORMAT_ERROR for nonsymmetric SPD storage,
+        !! LA_INVALID_INPUT_ERROR for options, or LA_OUT_OF_MEMORY_ERROR
+        !! for Cholesky index capacity or checked symbolic allocation.
+    character(len=*), intent(in), optional :: ordering
+        !! 'natural' (default) or 'rcm' for reverse Cuthill-McKee.
+    real(real64), intent(in), optional :: pivot_threshold
+        !! Finite threshold in (0,1]; defaults to full partial pivoting.
+    integer, intent(in), optional :: refinement_steps
+        !! Nonnegative number of correction solves; defaults to one.
+    character(len=*), intent(in), optional :: matrix_type
+        !! 'general' (default) or 'positive_definite' for Cholesky.
+    type(csr_matrix) :: empty_matrix
+    type(sparse_lu_factors) :: empty_factors
+    integer, allocatable, dimension(:) :: inverse
+    integer :: n, nnz, i, j, p, q, threads
+    character(len=7) :: method
+
+    this%analyzed = .false.
+    this%factored = .false.
+    this%positive_definite = .false.
+    this%original = empty_matrix
+    this%ordered = empty_matrix
+    this%factors = empty_factors
+    if (allocated(this%permutation)) deallocate(this%permutation)
+    if (allocated(this%source_index)) deallocate(this%source_index)
+    if (allocated(this%chol_parent)) deallocate(this%chol_parent)
+    if (allocated(this%chol_ptr)) deallocate(this%chol_ptr)
+    if (allocated(this%chol_rows)) deallocate(this%chol_rows)
+    if (allocated(this%chol_values)) deallocate(this%chol_values)
+    this%pivot_threshold = 1.0d0
+    this%refinement_steps = 1
+    flag = validate_csr_storage(a)
+    if (flag /= LA_NO_ERROR) return
+    n = size(a, 1)
+    if (size(a, 2) /= n) then
+        flag = LA_MATRIX_NOT_SQUARE_ERROR
+        return
+    end if
+    method = 'natural'
+    if (present(matrix_type)) then
+        select case (matrix_type)
+        case ('general')
+            this%positive_definite = .false.
+        case ('positive_definite')
+            this%positive_definite = .true.
+        case default
+            flag = LA_INVALID_INPUT_ERROR
+            return
+        end select
+    end if
+    if (this%positive_definite) then
+        if (present(pivot_threshold)) then
+            flag = LA_INVALID_INPUT_ERROR
+            return
+        end if
+        flag = direct_symmetric(a)
+        if (flag /= LA_NO_ERROR) return
+    end if
+    if (present(ordering)) then
+        if (ordering /= 'natural' .and. ordering /= 'rcm') then
+            flag = LA_INVALID_INPUT_ERROR
+            return
+        end if
+        method = ordering
+    end if
+    if (present(pivot_threshold)) then
+        if (.not.ieee_is_finite(pivot_threshold)) then
+            flag = LA_INVALID_INPUT_ERROR
+            return
+        end if
+        if (pivot_threshold <= 0.0d0 .or. pivot_threshold > 1.0d0) then
+            flag = LA_INVALID_INPUT_ERROR
+            return
+        end if
+        this%pivot_threshold = pivot_threshold
+    end if
+    if (present(refinement_steps)) then
+        if (refinement_steps < 0) then
+            flag = LA_INVALID_INPUT_ERROR
+            return
+        end if
+        this%refinement_steps = refinement_steps
+    end if
+    nnz = size(a%values)
+    allocate(this%permutation(n), this%source_index(nnz), inverse(n))
+    if (method == 'rcm') then
+        call direct_rcm_order(a, this%permutation)
+    else
+        this%permutation = [(i, i=1,n)]
+    end if
+    do i = 1, n
+        inverse(this%permutation(i)) = i
+    end do
+    this%original = a
+    this%ordered = create_empty_csr_matrix(n, n, nnz)
+    q = 1
+    do i = 1, n
+        this%ordered%row_indices(i) = q
+        j = this%permutation(i)
+        q = q+(a%row_indices(j+1)-a%row_indices(j))
+    end do
+    this%ordered%row_indices(n+1) = q
+    threads = direct_thread_count(nnz)
+    if (threads > 1) then
+        !$omp parallel do default(shared) private(i,j,p,q) schedule(static) &
+        !$omp num_threads(threads)
+        do i = 1, n
+            j = this%permutation(i)
+            q = this%ordered%row_indices(i)
+            do p = a%row_indices(j), a%row_indices(j+1)-1
+                this%ordered%column_indices(q) = inverse(a%column_indices(p))
+                this%source_index(q) = p
+                q = q+1
+            end do
+        end do
+        !$omp end parallel do
+    else
+        do i = 1, n
+            j = this%permutation(i)
+            q = this%ordered%row_indices(i)
+            do p = a%row_indices(j), a%row_indices(j+1)-1
+                this%ordered%column_indices(q) = inverse(a%column_indices(p))
+                this%source_index(q) = p
+                q = q+1
+            end do
+        end do
+    end if
+    if (this%positive_definite) then
+        call direct_cholesky_analyze(this, flag)
+        if (flag /= LA_NO_ERROR) return
+    end if
+    this%analyzed = .true.
+    flag = LA_NO_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_rcm_order(a, permutation)
+    !! Compute RCM on the undirected structural graph of A plus its transpose.
+    !! Components begin at their first unvisited vertex. Newly discovered
+    !! neighbors are sorted by structural degree, then by vertex number.
+    class(csr_matrix), intent(in) :: a
+        !! Valid square CSR matrix.
+    integer, intent(out), dimension(:) :: permutation
+        !! New-to-original vertex mapping.
+    type(csr_matrix) :: at
+    integer, allocatable, dimension(:) :: queue, marker
+    integer(int64), allocatable, dimension(:) :: degree
+    logical, allocatable, dimension(:) :: visited
+    integer :: n, i, root, head, tail, first, vertex, p, neighbor
+
+    n = size(a, 1)
+    at = transpose(a)
+    allocate(queue(n), degree(n), visited(n), marker(n))
+    visited = .false.
+    marker = 0
+    do i = 1, n
+        degree(i) = 0
+        marker(i) = i
+        do p = a%row_indices(i), a%row_indices(i+1)-1
+            neighbor = a%column_indices(p)
+            if (marker(neighbor) == i) cycle
+            marker(neighbor) = i
+            degree(i) = degree(i)+1
+        end do
+        do p = at%row_indices(i), at%row_indices(i+1)-1
+            neighbor = at%column_indices(p)
+            if (marker(neighbor) == i) cycle
+            marker(neighbor) = i
+            degree(i) = degree(i)+1
+        end do
+    end do
+    head = 1
+    tail = 0
+    do root = 1, n
+        if (visited(root)) cycle
+        tail = tail+1
+        queue(tail) = root
+        visited(root) = .true.
+        do while (head <= tail)
+            vertex = queue(head)
+            head = head+1
+            first = tail+1
+            do p = a%row_indices(vertex), a%row_indices(vertex+1)-1
+                neighbor = a%column_indices(p)
+                if (visited(neighbor)) cycle
+                visited(neighbor) = .true.
+                tail = tail+1
+                queue(tail) = neighbor
+            end do
+            do p = at%row_indices(vertex), at%row_indices(vertex+1)-1
+                neighbor = at%column_indices(p)
+                if (visited(neighbor)) cycle
+                visited(neighbor) = .true.
+                tail = tail+1
+                queue(tail) = neighbor
+            end do
+            call direct_sort_neighbors(queue(first:tail), degree)
+        end do
+    end do
+    do i = 1, n
+        permutation(i) = queue(n+1-i)
+    end do
+end subroutine
+
+! ------------------------------------------------------------------------------
+function direct_symmetric(a) result(flag)
+    !! Check symmetric storage and values, allowing roundoff-level differences.
+    class(csr_matrix), intent(in) :: a
+        !! Valid square CSR matrix.
+    integer :: flag
+        !! LA_NO_ERROR or LA_MATRIX_FORMAT_ERROR.
+    type(csr_matrix) :: at
+    integer, allocatable, dimension(:) :: mark, slot
+    integer :: n, i, p, j
+    real(real64) :: left, right, scale
+    n = size(a, 1)
+    at = transpose(a)
+    allocate(mark(n), slot(n), source=0)
+    flag = LA_MATRIX_FORMAT_ERROR
+    do i = 1, n
+        if (a%row_indices(i+1)-a%row_indices(i) /= &
+            at%row_indices(i+1)-at%row_indices(i)) return
+        do p = a%row_indices(i), a%row_indices(i+1)-1
+            j = a%column_indices(p)
+            mark(j) = i
+            slot(j) = p
+        end do
+        do p = at%row_indices(i), at%row_indices(i+1)-1
+            j = at%column_indices(p)
+            if (mark(j) /= i) return
+            left = a%values(slot(j))
+            right = at%values(p)
+            scale = max(abs(left), abs(right))
+            if (abs(left*0.5d0-right*0.5d0) > &
+                50.0d0*epsilon(0.0d0)*scale) return
+        end do
+    end do
+    flag = LA_NO_ERROR
+end function
+
+! ------------------------------------------------------------------------------
+subroutine direct_cholesky_analyze(this, flag)
+    !! Construct the elimination tree and lower-factor structural pattern.
+    class(sparse_direct_solver), intent(inout) :: this
+        !! Solver with an ordered CSR pattern.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR for index capacity.
+    type(csr_matrix) :: at
+    integer, allocatable, dimension(:) :: ancestor, mark, counts, next
+    integer :: n, k, p, i, previous, stat
+    integer(int64) :: total
+    n = size(this%ordered, 1)
+    at = transpose(this%ordered)
+    allocate(this%chol_parent(n), ancestor(n), mark(n), counts(n), next(n))
+    this%chol_parent = 0
+    ancestor = 0
+    ! Compress ancestor paths as upper-triangular columns are visited to
+    ! construct the elimination tree without explicitly forming the fill.
+    do k = 1, n
+        do p = at%row_indices(k), at%row_indices(k+1)-1
+            i = at%column_indices(p)
+            do while (i > 0 .and. i < k)
+                previous = ancestor(i)
+                ancestor(i) = k
+                if (previous == 0) this%chol_parent(i) = k
+                i = previous
+            end do
+        end do
+    end do
+    mark = 0
+    counts = 1
+    ! A column's tree reach identifies the lower-factor entries in that row.
+    ! Count first, then repeat the reach to populate columns in row order.
+    do k = 1, n
+        do p = at%row_indices(k), at%row_indices(k+1)-1
+            i = at%column_indices(p)
+            do while (i > 0 .and. i < k)
+                if (mark(i) == k) exit
+                mark(i) = k
+                counts(i) = counts(i)+1
+                i = this%chol_parent(i)
+            end do
+        end do
+    end do
+    allocate(this%chol_ptr(n+1))
+    this%chol_ptr(1) = 1
+    total = 1
+    flag = LA_OUT_OF_MEMORY_ERROR
+    do i = 1, n
+        total = total+int(counts(i),int64)
+        if (total > int(huge(i),int64)) return
+        this%chol_ptr(i+1) = int(total)
+    end do
+    allocate(this%chol_rows(int(total)-1), stat=stat)
+    if (stat /= 0) return
+    do i = 1, n
+        this%chol_rows(this%chol_ptr(i)) = i
+        next(i) = this%chol_ptr(i)+1
+    end do
+    mark = 0
+    do k = 1, n
+        do p = at%row_indices(k), at%row_indices(k+1)-1
+            i = at%column_indices(p)
+            do while (i > 0 .and. i < k)
+                if (mark(i) == k) exit
+                mark(i) = k
+                this%chol_rows(next(i)) = k
+                next(i) = next(i)+1
+                i = this%chol_parent(i)
+            end do
+        end do
+    end do
+    flag = LA_NO_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_cholesky_factor(this, flag)
+    !! Numerically factor the ordered SPD matrix using its symbolic pattern.
+    class(sparse_direct_solver), intent(inout) :: this
+        !! Analyzed solver with current ordered coefficients.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR, LA_POSITIVE_DEFINITE_ERROR, or allocation failure.
+    type(csr_matrix) :: at
+    integer, allocatable, dimension(:) :: mark, reach, next
+    integer(int64), allocatable, dimension(:) :: key
+    real(real64), allocatable, dimension(:) :: work
+    real(real64) :: value, diagonal
+    integer :: n, k, p, i, count, t, j, stat
+
+    n = size(this%ordered, 1)
+    at = transpose(this%ordered)
+    if (allocated(this%chol_values)) deallocate(this%chol_values)
+    allocate(this%chol_values(size(this%chol_rows)), stat=stat)
+    flag = LA_OUT_OF_MEMORY_ERROR
+    if (stat /= 0) return
+    allocate(mark(n), reach(n), next(n), key(n), work(n), stat=stat)
+    if (stat /= 0) return
+    mark = 0
+    work = 0.0d0
+    next = this%chol_ptr(:n)+1
+    key = [(int(i,int64), i=1,n)]
+    flag = LA_POSITIVE_DEFINITE_ERROR
+    do k = 1, n
+        count = 0
+        do p = at%row_indices(k), at%row_indices(k+1)-1
+            i = at%column_indices(p)
+            if (i > k) cycle
+            work(i) = at%values(p)
+            do while (i > 0 .and. i < k)
+                if (mark(i) == k) exit
+                mark(i) = k
+                count = count+1
+                reach(count) = i
+                i = this%chol_parent(i)
+            end do
+        end do
+        ! Increasing vertex order is a valid order for the left-looking
+        ! updates; each completed column contributes to later row entries.
+        call direct_sort_neighbors(reach(:count), key)
+        diagonal = work(k)
+        do t = 1, count
+            i = reach(t)
+            value = work(i)/this%chol_values(this%chol_ptr(i))
+            if (.not.ieee_is_finite(value)) return
+            do p = this%chol_ptr(i)+1, next(i)-1
+                j = this%chol_rows(p)
+                work(j) = work(j)-this%chol_values(p)*value
+            end do
+            diagonal = diagonal-value*value
+            this%chol_values(next(i)) = value
+            next(i) = next(i)+1
+        end do
+        if (.not.ieee_is_finite(diagonal) .or. diagonal <= 0.0d0) return
+        this%chol_values(this%chol_ptr(k)) = sqrt(diagonal)
+        work(k) = 0.0d0
+        do t = 1, count
+            work(reach(t)) = 0.0d0
+        end do
+    end do
+    flag = LA_NO_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_cholesky_solve(this, b, x)
+    !! Apply prepared sparse lower and transposed-lower triangular solves.
+    class(sparse_direct_solver), intent(in) :: this
+        !! Solver with numerical Cholesky factors.
+    real(real64), intent(in), dimension(:) :: b
+        !! Right-hand side in ordered coordinates.
+    real(real64), intent(out), dimension(:) :: x
+        !! Solution in ordered coordinates.
+    integer :: i, p, n
+    n = size(b)
+    x = b
+    do i = 1, n
+        x(i) = x(i)/this%chol_values(this%chol_ptr(i))
+        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
+            x(this%chol_rows(p)) = x(this%chol_rows(p)) - &
+                this%chol_values(p)*x(i)
+        end do
+    end do
+    do i = n, 1, -1
+        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
+            x(i) = x(i)-this%chol_values(p)*x(this%chol_rows(p))
+        end do
+        x(i) = x(i)/this%chol_values(this%chol_ptr(i))
+    end do
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_sort_neighbors(nodes, degree)
+    !! Heap-sort discovered vertices in ascending degree and vertex order.
+    integer, intent(inout), dimension(:) :: nodes
+        !! Discovered vertices, sorted in place.
+    integer(int64), intent(in), dimension(:) :: degree
+        !! Structural degree key for every vertex.
+    integer :: count, start, last, parent, child, value
+    count = size(nodes)
+    do start = count/2, 1, -1
+        parent = start
+        value = nodes(parent)
+        do while (parent <= count/2)
+            child = 2*parent
+            if (child < count) then
+                if (direct_degree_greater(nodes(child+1), nodes(child), &
+                    degree)) child = child+1
+            end if
+            if (.not.direct_degree_greater(nodes(child), value, degree)) exit
+            nodes(parent) = nodes(child)
+            parent = child
+        end do
+        nodes(parent) = value
+    end do
+    do last = count, 2, -1
+        value = nodes(last)
+        nodes(last) = nodes(1)
+        parent = 1
+        do while (parent <= (last-1)/2)
+            child = 2*parent
+            if (child < last-1) then
+                if (direct_degree_greater(nodes(child+1), nodes(child), &
+                    degree)) child = child+1
+            end if
+            if (.not.direct_degree_greater(nodes(child), value, degree)) exit
+            nodes(parent) = nodes(child)
+            parent = child
+        end do
+        nodes(parent) = value
+    end do
+end subroutine
+
+! ------------------------------------------------------------------------------
+pure function direct_degree_greater(i, j, degree) result(greater)
+    !! Compare structural degree keys with a deterministic index tie-breaker.
+    integer, intent(in) :: i
+        !! First vertex.
+    integer, intent(in) :: j
+        !! Second vertex.
+    integer(int64), intent(in), dimension(:) :: degree
+        !! Degree keys.
+    logical :: greater
+        !! True if I sorts after J.
+    greater = degree(i) > degree(j)
+    if (degree(i) == degree(j)) greater = i > j
+end function
+
+! ------------------------------------------------------------------------------
+integer function direct_thread_count(work) result(threads)
+    !! Select a team only when enough work exists and no team is active.
+    integer, intent(in) :: work
+        !! Number of stored entries to process.
+    threads = 1
+    if (omp_in_parallel()) return
+    threads = min(omp_get_max_threads(), omp_get_thread_limit(), &
+        max(1,work/50000))
+end function
+
+! ------------------------------------------------------------------------------
+subroutine direct_factor(this, a, flag)
+    !! Refactor values with an exactly matching analyzed CSR layout. Any
+    !! failure invalidates previous factors but preserves the analysis.
+    class(sparse_direct_solver), intent(inout) :: this
+        !! Previously analyzed solver.
+    class(csr_matrix), intent(in) :: a
+        !! Matrix with identical row pointers and column order to analysis.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR, a validation status, LA_MATRIX_FORMAT_ERROR for a
+        !! changed or nonsymmetric pattern/values, LA_SINGULAR_MATRIX_ERROR
+        !! for LU, LA_POSITIVE_DEFINITE_ERROR for Cholesky, or an index,
+        !! allocation, or numerical error.
+    integer :: n, i, ierr, threads
+    this%factored = .false.
+    flag = LA_NOT_INITIALIZED_ERROR
+    if (.not.this%analyzed) return
+    flag = validate_csr_storage(a)
+    if (flag /= LA_NO_ERROR) return
+    n = size(this%original, 1)
+    flag = LA_MATRIX_FORMAT_ERROR
+    if (size(a, 1) /= n .or. size(a, 2) /= n) return
+    if (size(a%values) /= size(this%original%values)) return
+    if (any(a%row_indices /= this%original%row_indices)) return
+    if (any(a%column_indices /= this%original%column_indices)) return
+    if (this%positive_definite) then
+        flag = direct_symmetric(a)
+        if (flag /= LA_NO_ERROR) return
+    end if
+    threads = direct_thread_count(size(a%values))
+    if (threads > 1) then
+        !$omp parallel do default(shared) private(i) schedule(static) &
+        !$omp num_threads(threads)
+        do i = 1, size(a%values)
+            this%ordered%values(i) = a%values(this%source_index(i))
+        end do
+        !$omp end parallel do
+    else
+        do i = 1, size(a%values)
+            this%ordered%values(i) = a%values(this%source_index(i))
+        end do
+    end if
+    if (this%positive_definite) then
+        call direct_cholesky_factor(this, flag)
+        if (flag /= LA_NO_ERROR) return
+    else
+        call sparse_lu_factor(n, this%ordered%values, &
+            this%ordered%column_indices, this%ordered%row_indices, &
+            this%pivot_threshold, this%factors, ierr)
+        if (ierr < 0) then
+            flag = LA_OUT_OF_MEMORY_ERROR
+            return
+        else if (ierr > 0) then
+            flag = LA_SINGULAR_MATRIX_ERROR
+            return
+        end if
+        if (.not.all(ieee_is_finite(this%factors%l_values)) .or. &
+            .not.all(ieee_is_finite(this%factors%u_values))) then
+            flag = LA_INVALID_OPERATION_ERROR
+            return
+        end if
+    end if
+    this%original%values = a%values
+    this%factored = .true.
+    flag = LA_NO_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_solve(this, b, x, flag)
+    !! Solve the original system with prepared factors and fixed refinement.
+    !! On failure X is filled with NaNs and FLAG is nonzero.
+    class(sparse_direct_solver), intent(in) :: this
+        !! Factored solver; not modified and safe for independent calls.
+    real(real64), intent(in), dimension(:) :: b
+        !! Finite RHS, not overlapping X.
+    real(real64), intent(out), dimension(:) :: x
+        !! Caller-owned N-element solution.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR, an initialization/dimension/input error, or
+        !! LA_INVALID_OPERATION_ERROR for nonfinite numerical results.
+    real(real64), allocatable, dimension(:) :: rhs, work, residual
+    integer :: n, step
+    x = ieee_value(0.0d0, ieee_quiet_nan)
+    flag = LA_NOT_INITIALIZED_ERROR
+    if (.not.this%factored) return
+    n = size(this%original, 1)
+    flag = LA_MATRIX_DIMENSION_ERROR
+    if (size(b) /= n .or. size(x) /= n) return
+    flag = LA_INVALID_INPUT_ERROR
+    if (.not.all(ieee_is_finite(b))) return
+    allocate(rhs(n), work(n), residual(n))
+    rhs = b(this%permutation)
+    if (this%positive_definite) then
+        call direct_cholesky_solve(this, rhs, work)
+    else
+        call sparse_lu_solve(this%factors, rhs, work)
+    end if
+    flag = LA_INVALID_OPERATION_ERROR
+    if (.not.all(ieee_is_finite(work))) return
+    x(this%permutation) = work
+    do step = 1, this%refinement_steps
+        call direct_residual(this%original, b, x, residual)
+        if (.not.all(ieee_is_finite(residual))) then
+            x = ieee_value(0.0d0, ieee_quiet_nan)
+            return
+        end if
+        rhs = residual(this%permutation)
+        if (this%positive_definite) then
+            call direct_cholesky_solve(this, rhs, work)
+        else
+            call sparse_lu_solve(this%factors, rhs, work)
+        end if
+        if (.not.all(ieee_is_finite(work))) then
+            x = ieee_value(0.0d0, ieee_quiet_nan)
+            return
+        end if
+        x(this%permutation) = x(this%permutation) + work
+        if (.not.all(ieee_is_finite(x))) then
+            x = ieee_value(0.0d0, ieee_quiet_nan)
+            return
+        end if
+    end do
+    flag = LA_NO_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_residual(a, b, x, residual)
+    !! Compute B-A*X with independent rows and guarded OpenMP.
+    class(csr_matrix), intent(in) :: a
+        !! Valid coefficient matrix.
+    real(real64), intent(in), dimension(:) :: b
+        !! Original right-hand side.
+    real(real64), intent(in), dimension(:) :: x
+        !! Current solution.
+    real(real64), intent(out), dimension(:) :: residual
+        !! Residual in caller-owned storage.
+    integer :: i, p, threads
+    real(real64) :: value
+    threads = direct_thread_count(size(a%values))
+    if (threads > 1) then
+        !$omp parallel do default(shared) private(i,p,value) schedule(static) &
+        !$omp num_threads(threads)
+        do i = 1, size(b)
+            value = b(i)
+            do p = a%row_indices(i), a%row_indices(i+1)-1
+                value = value-a%values(p)*x(a%column_indices(p))
+            end do
+            residual(i) = value
+        end do
+        !$omp end parallel do
+    else
+        do i = 1, size(b)
+            value = b(i)
+            do p = a%row_indices(i), a%row_indices(i+1)-1
+                value = value-a%values(p)*x(a%column_indices(p))
+            end do
+            residual(i) = value
+        end do
+    end if
+end subroutine
+
+! ------------------------------------------------------------------------------
+pure function direct_is_analyzed(this) result(ready)
+    !! Query whether pattern analysis is available.
+    class(sparse_direct_solver), intent(in) :: this
+        !! Solver to inspect.
+    logical :: ready
+        !! True after successful analysis.
+    ready = this%analyzed
+end function
+
+! ------------------------------------------------------------------------------
+pure function direct_is_factored(this) result(ready)
+    !! Query whether numerical factors are available.
+    class(sparse_direct_solver), intent(in) :: this
+        !! Solver to inspect.
+    logical :: ready
+        !! True after successful numerical factorization.
+    ready = this%factored
+end function
+
+! ------------------------------------------------------------------------------
+pure function direct_factor_nonzeros(this) result(nnz)
+    !! Count stored L entries for Cholesky, or L and U entries for LU.
+    class(sparse_direct_solver), intent(in) :: this
+        !! Solver to inspect.
+    integer(int64) :: nnz
+        !! Factor entries, or zero when numerical factors are unavailable.
+    nnz = 0
+    if (.not.this%factored) return
+    if (this%positive_definite) then
+        nnz = size(this%chol_values,kind=int64)
+    else
+        nnz = size(this%factors%l_values,kind=int64) + &
+            size(this%factors%u_values,kind=int64)
+    end if
+end function
+
+! ------------------------------------------------------------------------------
 function csr_solve_sparse_direct(a, b, droptol) result(x)
     !! Solves the CSR system with a native sparse LU factorization using
     !! threshold partial pivoting, followed by one step of iterative
@@ -804,10 +1530,9 @@ function csr_solve_sparse_direct(a, b, droptol) result(x)
         !! matrix yields NaNs.
 
     ! Local Variables
-    integer :: i, p, n, flag, ierr
-    real(real64) :: tol, s
-    real(real64), allocatable, dimension(:) :: r, dx
-    type(sparse_lu_factors) :: factors
+    integer :: n, flag
+    real(real64) :: tol
+    type(sparse_direct_solver) :: solver
 
     ! Initialization
     if (present(droptol)) then
@@ -825,32 +1550,17 @@ function csr_solve_sparse_direct(a, b, droptol) result(x)
     if (size(b) /= n) then
         error stop 2
     end if
-    ierr = validate_csr_storage(a)
-    if (ierr /= LA_NO_ERROR) error stop ierr
-    if (.not.ieee_is_finite(tol) .or. tol <= 0.0d0 .or. tol > 1.0d0) &
-        error stop LA_INVALID_INPUT_ERROR
     if (.not.all(ieee_is_finite(b))) error stop LA_INVALID_INPUT_ERROR
-
-    ! Factorization. A zero pivot means the matrix is singular.
-    call sparse_lu_factor(n, a%values, a%column_indices, a%row_indices, tol, &
-        factors, flag)
-    if (flag /= 0) then
+    call solver%analyze(a, flag, pivot_threshold=tol)
+    if (flag /= LA_NO_ERROR) error stop flag
+    call solver%factor(a, flag)
+    if (flag == LA_SINGULAR_MATRIX_ERROR) then
         x = ieee_value(0.0d0, ieee_quiet_nan)
         return
     end if
-
-    ! Solve, then refine once: x = x + A^{-1} (b - A x)
-    call sparse_lu_solve(factors, b, x)
-    allocate(r(n), dx(n))
-    do i = 1, n
-        s = b(i)
-        do p = a%row_indices(i), a%row_indices(i+1) - 1
-            s = s - a%values(p) * x(a%column_indices(p))
-        end do
-        r(i) = s
-    end do
-    call sparse_lu_solve(factors, r, dx)
-    x = x + dx
+    if (flag /= LA_NO_ERROR) error stop flag
+    call solver%solve(b, x, flag)
+    if (flag /= LA_NO_ERROR) error stop flag
 end function
 
 ! ******************************************************************************

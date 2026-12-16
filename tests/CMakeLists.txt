@@ -57,6 +57,9 @@ set_tests_properties(triangular_schedule_bad_work PROPERTIES WILL_FAIL TRUE)
 add_executable(test_amg test_amg.f90)
 target_link_libraries(test_amg PRIVATE linalg)
 add_test(NAME amg COMMAND test_amg)
+add_executable(test_sparse_direct test_sparse_direct.f90)
+target_link_libraries(test_sparse_direct PRIVATE linalg)
+add_test(NAME sparse_direct COMMAND test_sparse_direct)
 if (${BUILD_SHARED_LIBS} AND WIN32)
     add_custom_command(
         TARGET test_checked_eigen POST_BUILD
@@ -77,6 +80,13 @@ if (${BUILD_SHARED_LIBS} AND WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy
         $<TARGET_RUNTIME_DLLS:test_amg>
         $<TARGET_FILE_DIR:test_amg>
+        COMMAND_EXPAND_LISTS
+    )
+    add_custom_command(
+        TARGET test_sparse_direct POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+        $<TARGET_RUNTIME_DLLS:test_sparse_direct>
+        $<TARGET_FILE_DIR:test_sparse_direct>
         COMMAND_EXPAND_LISTS
     )
 endif()

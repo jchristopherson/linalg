@@ -2,7 +2,7 @@ module linalg_sparse_kernels
     !! Native CSR and MSR kernels that replace the SPARSKIT routines formerly
     !! used by LINALG_SPARSE and LINALG_LU. Routines operate on raw arrays with
     !! 1-based pointers and assume the caller has validated the storage.
-    use iso_fortran_env, only : real64
+    use iso_fortran_env, only : real64, int64
     use omp_lib, only : omp_get_max_threads, omp_get_num_threads, omp_get_thread_limit, &
         omp_get_active_level, omp_get_max_active_levels
     implicit none
@@ -1103,7 +1103,11 @@ pure subroutine reserve_store(sc, sv, needed)
 
     cap = size(sc)
     if (needed <= cap) return
-    cap = max(needed, 2 * cap)
+    if (cap > huge(cap)/2) then
+        cap = needed
+    else
+        cap = max(needed, 2 * cap)
+    end if
     allocate(tc(cap), source = 0)
     allocate(tv(cap), source = 0.0d0)
     tc(:size(sc)) = sc
@@ -1135,8 +1139,8 @@ pure subroutine sparse_lu_factor(n, av, ac, ai, pivot_tol, factors, flag)
     type(sparse_lu_factors), intent(out) :: factors
         !! The computed factors, valid when FLAG is zero.
     integer, intent(out) :: flag
-        !! Zero on success. Otherwise, the pivot step with no nonzero
-        !! candidate, which indicates a singular matrix.
+        !! Zero on success; a positive pivot step indicates a singular
+        !! matrix, and -1 indicates sparse index capacity was exceeded.
 
     ! Local Variables
     integer :: k, p, q, i, j, jp, t, top, head, child, nzl, nzu, pivot_row, nnz, cap
@@ -1178,6 +1182,10 @@ pure subroutine sparse_lu_factor(n, av, ac, ai, pivot_tol, factors, flag)
     allocate(pinv(n), xi(n), stack(n), pstack(n), mark(n), source = 0)
     allocate(x(n), source = 0.0d0)
     allocate(factors%l_ptr(n+1), factors%u_ptr(n+1), source = 0)
+    if (int(nnz,int64) + int(n,int64) + 1 > int(huge(cap),int64)) then
+        flag = -1
+        return
+    end if
     cap = nnz + n + 1
     allocate(lr(cap), ur(cap), source = 0)
     allocate(lv(cap), uv(cap), source = 0.0d0)
@@ -1188,6 +1196,11 @@ pure subroutine sparse_lu_factor(n, av, ac, ai, pivot_tol, factors, flag)
         factors%l_ptr(k) = nzl + 1
         factors%u_ptr(k) = nzu + 1
         ! A column adds at most N+1 entries to each factor
+        if (int(max(nzl,nzu),int64) + int(n,int64) + 1 > &
+            int(huge(cap),int64)) then
+            flag = -1
+            return
+        end if
         call reserve_store(lr, lv, nzl + n + 1)
         call reserve_store(ur, uv, nzu + n + 1)
 

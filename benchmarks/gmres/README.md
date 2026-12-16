@@ -97,8 +97,7 @@ For comparison, a separate synthetic matrix of 256 independent dense
 100-by-100 SPD blocks (`2I + ones`) produced three factorization times of
 0.135-0.151 s with one thread and 0.099-0.107 s with four threads. This
 favorable wide-level example is not representative of a connected 3D
-problem. All results depend on the machine and other workloads; neither
-example establishes performance at 500,000 equations.
+problem. All results depend on the machine and other workloads.
 
 ## Existing sparse GMRES benchmark
 

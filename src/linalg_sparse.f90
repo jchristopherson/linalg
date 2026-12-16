@@ -4,7 +4,7 @@ module linalg_sparse
     !! Provides sparse matrix types, conversions, arithmetic, and iterative or direct solvers.
     use iso_fortran_env, only : real64, int64
     use omp_lib, only : omp_in_parallel, omp_get_max_threads, &
-        omp_get_thread_limit
+        omp_get_thread_limit, omp_get_thread_num
     use blas
     use linalg_errors
     use linalg_gmres, only : gmres_restarted
@@ -95,12 +95,12 @@ type :: sparse_direct_solver
     logical :: positive_definite = .false.
         !! Select Cholesky rather than general pivoted LU.
 contains
-    procedure :: analyze => direct_analyze
-    procedure :: factor => direct_factor
-    procedure :: solve => direct_solve
-    procedure :: is_analyzed => direct_is_analyzed
-    procedure :: is_factored => direct_is_factored
-    procedure :: factor_nonzeros => direct_factor_nonzeros
+    procedure, public :: analyze => direct_analyze
+    procedure, public :: factor => direct_factor
+    procedure, public :: solve => direct_solve
+    procedure, public :: is_analyzed => direct_is_analyzed
+    procedure, public :: is_factored => direct_is_factored
+    procedure, public :: factor_nonzeros => direct_factor_nonzeros
 end type
 
 ! ------------------------------------------------------------------------------
@@ -824,7 +824,7 @@ end function
 subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
     refinement_steps, matrix_type)
     !! Analyze a CSR pattern and cache a symmetric permutation. The optional
-    !! RCM ordering is a bandwidth heuristic, not a fill or memory guarantee.
+    !! RCM and nested dissection are heuristics, not fill or memory guarantees.
     !! Cholesky analysis additionally builds the symbolic lower-factor pattern.
     !! Failure clears the previous analysis and numerical factors.
     class(sparse_direct_solver), intent(inout) :: this
@@ -837,7 +837,7 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
         !! LA_INVALID_INPUT_ERROR for options, or LA_OUT_OF_MEMORY_ERROR
         !! for Cholesky index capacity or checked symbolic allocation.
     character(len=*), intent(in), optional :: ordering
-        !! 'natural' (default) or 'rcm' for reverse Cuthill-McKee.
+        !! 'natural' (default), 'rcm', or 'nd' for nested dissection.
     real(real64), intent(in), optional :: pivot_threshold
         !! Finite threshold in (0,1]; defaults to full partial pivoting.
     integer, intent(in), optional :: refinement_steps
@@ -892,7 +892,8 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
         if (flag /= LA_NO_ERROR) return
     end if
     if (present(ordering)) then
-        if (ordering /= 'natural' .and. ordering /= 'rcm') then
+        if (ordering /= 'natural' .and. ordering /= 'rcm' .and. &
+            ordering /= 'nd') then
             flag = LA_INVALID_INPUT_ERROR
             return
         end if
@@ -920,6 +921,8 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
     allocate(this%permutation(n), this%source_index(nnz), inverse(n))
     if (method == 'rcm') then
         call direct_rcm_order(a, this%permutation)
+    else if (method == 'nd') then
+        call direct_nd_order(a, this%permutation)
     else
         this%permutation = [(i, i=1,n)]
     end if
@@ -1034,6 +1037,186 @@ subroutine direct_rcm_order(a, permutation)
     end do
     do i = 1, n
         permutation(i) = queue(n+1-i)
+    end do
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_nd_order(a, permutation)
+    !! Recursively bisect the undirected graph with breadth-first separators.
+    !! Components are ordered independently; small or poorly balanced
+    !! subgraphs retain their input order.
+    class(csr_matrix), intent(in) :: a
+        !! Valid square CSR matrix.
+    integer, intent(out), dimension(:) :: permutation
+        !! New-to-original vertex mapping.
+    type(csr_matrix) :: at
+    integer, allocatable, dimension(:) :: nodes, member, distance, queue
+    integer :: n, i, output
+
+    n = size(a, 1)
+    at = transpose(a)
+    allocate(nodes(n), member(n), distance(n), queue(n))
+    nodes = [(i, i=1,n)]
+    member = 0
+    output = 0
+    call direct_nd_partition(a, at, nodes, permutation, output, &
+        member, distance, queue)
+end subroutine
+
+! ------------------------------------------------------------------------------
+recursive subroutine direct_nd_partition(a, at, nodes, permutation, output, &
+    member, distance, queue)
+    !! Order disconnected components and then split a connected subgraph.
+    class(csr_matrix), intent(in) :: a
+        !! Original graph.
+    class(csr_matrix), intent(in) :: at
+        !! Transposed graph.
+    integer, intent(inout), dimension(:) :: nodes
+        !! Vertices in the current induced subgraph.
+    integer, intent(inout), dimension(:) :: permutation
+        !! Completed portions of the permutation.
+    integer, intent(inout) :: output
+        !! Number of vertices already ordered.
+    integer, intent(inout), dimension(:) :: member
+        !! Membership workspace.
+    integer, intent(inout), dimension(:) :: distance
+        !! Breadth-first distance workspace.
+    integer, intent(inout), dimension(:) :: queue
+        !! Breadth-first queue workspace.
+    integer, allocatable, dimension(:) :: ends, counts, temporary
+    integer :: n, i, j, tail, components, first, last, root, maxlevel
+    integer :: level, left, right, best, best_score, score, separator
+
+    n = size(nodes)
+    if (n <= 32) then
+        permutation(output+1:output+n) = nodes
+        output = output+n
+        return
+    end if
+    member(nodes) = 1
+    distance(nodes) = -1
+    allocate(ends(n))
+    tail = 0
+    components = 0
+    do i = 1, n
+        root = nodes(i)
+        if (distance(root) >= 0) cycle
+        call direct_nd_bfs(a, at, root, member, distance, queue, tail)
+        components = components+1
+        ends(components) = tail
+    end do
+    nodes = queue(:n)
+    if (components > 1) then
+        member(nodes) = 0
+        first = 1
+        do i = 1, components
+            last = ends(i)
+            call direct_nd_partition(a, at, nodes(first:last), permutation, &
+                output, member, distance, queue)
+            first = last+1
+        end do
+        return
+    end if
+    deallocate(ends)
+    root = nodes(n)
+    distance(nodes) = -1
+    tail = 0
+    call direct_nd_bfs(a, at, root, member, distance, queue, tail)
+    maxlevel = maxval(distance(nodes))
+    allocate(counts(0:maxlevel), source=0)
+    do i = 1, n
+        counts(distance(nodes(i))) = counts(distance(nodes(i)))+1
+    end do
+    left = 0
+    best = -1
+    best_score = n
+    do level = 0, maxlevel
+        right = n-left-counts(level)
+        score = max(left, right)
+        if (left > 0 .and. right > 0 .and. score < best_score) then
+            best = level
+            best_score = score
+        end if
+        left = left+counts(level)
+    end do
+    if (best < 0 .or. n-best_score-counts(max(0,best)) < n/16) then
+        member(nodes) = 0
+        permutation(output+1:output+n) = nodes
+        output = output+n
+        return
+    end if
+    left = sum(counts(:best-1))
+    separator = counts(best)
+    allocate(temporary(n))
+    i = 0
+    j = left
+    tail = n-separator
+    do level = 1, n
+        root = nodes(level)
+        if (distance(root) < best) then
+            i = i+1
+            temporary(i) = root
+        else if (distance(root) > best) then
+            j = j+1
+            temporary(j) = root
+        else
+            tail = tail+1
+            temporary(tail) = root
+        end if
+    end do
+    nodes = temporary
+    deallocate(temporary, counts)
+    member(nodes) = 0
+    ! A complete BFS level separates the two sides. Ordering it last makes
+    ! their elimination subtrees independent.
+    call direct_nd_partition(a, at, nodes(:left), permutation, output, &
+        member, distance, queue)
+    call direct_nd_partition(a, at, nodes(left+1:n-separator), permutation, &
+        output, member, distance, queue)
+    call direct_nd_partition(a, at, nodes(n-separator+1:), permutation, &
+        output, member, distance, queue)
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_nd_bfs(a, at, root, member, distance, queue, tail)
+    !! Append one induced connected component to the queue.
+    class(csr_matrix), intent(in) :: a
+        !! Original graph.
+    class(csr_matrix), intent(in) :: at
+        !! Transposed graph.
+    integer, intent(in) :: root
+        !! Starting vertex.
+    integer, intent(in), dimension(:) :: member
+        !! Nonzero for vertices in the current subgraph.
+    integer, intent(inout), dimension(:) :: distance
+        !! Negative for unvisited vertices; otherwise their BFS distance.
+    integer, intent(inout), dimension(:) :: queue
+        !! Queue containing previously visited components and this component.
+    integer, intent(inout) :: tail
+        !! Last queue entry.
+    integer :: head, vertex, p, neighbor
+
+    head = tail+1
+    tail = tail+1
+    queue(tail) = root
+    distance(root) = 0
+    do while (head <= tail)
+        vertex = queue(head)
+        head = head+1
+        do p = a%row_indices(vertex), a%row_indices(vertex+1)-1
+            neighbor = a%column_indices(p)
+            if (member(neighbor) == 0 .or. distance(neighbor) >= 0) cycle
+            tail = tail+1
+            queue(tail) = neighbor
+            distance(neighbor) = distance(vertex)+1
+        end do
+        do p = at%row_indices(vertex), at%row_indices(vertex+1)-1
+            neighbor = at%column_indices(p)
+            if (member(neighbor) == 0 .or. distance(neighbor) >= 0) cycle
+            tail = tail+1
+            queue(tail) = neighbor
+            distance(neighbor) = distance(vertex)+1
+        end do
     end do
 end subroutine
 
@@ -1160,8 +1343,14 @@ subroutine direct_cholesky_factor(this, flag)
     integer(int64), allocatable, dimension(:) :: key
     real(real64), allocatable, dimension(:) :: work
     real(real64) :: value, diagonal
-    integer :: n, k, p, i, count, t, j, stat
+    integer :: n, k, p, i, count, t, j, stat, threads
+    logical :: attempted
 
+    threads = direct_thread_count(size(this%chol_rows))
+    if (threads > 1) then
+        call direct_cholesky_factor_parallel(this, threads, attempted, flag)
+        if (attempted) return
+    end if
     n = size(this%ordered, 1)
     at = transpose(this%ordered)
     if (allocated(this%chol_values)) deallocate(this%chol_values)
@@ -1211,6 +1400,199 @@ subroutine direct_cholesky_factor(this, flag)
         do t = 1, count
             work(reach(t)) = 0.0d0
         end do
+    end do
+    flag = LA_NO_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
+    !! Factor independent elimination-tree levels in parallel when worthwhile.
+    !! A row only reads completed descendant rows and writes its own entries.
+    class(sparse_direct_solver), intent(inout) :: this
+        !! Analyzed solver with current ordered coefficients.
+    integer, intent(in) :: requested
+        !! Maximum team size permitted by the runtime and work threshold.
+    logical, intent(out) :: attempted
+        !! True if the parallel path was selected, including allocation errors.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR, LA_POSITIVE_DEFINITE_ERROR, or allocation failure.
+    type(csr_matrix) :: at
+    integer, allocatable, dimension(:) :: level, level_ptr, level_rows, next
+    integer, allocatable, dimension(:) :: row_ptr, row_columns, row_slots
+    integer(int64), allocatable, dimension(:) :: level_work
+    integer(int64) :: parallel_work
+    real(real64), allocatable, dimension(:,:) :: work
+    integer :: n, i, k, p, l, levels, threads, stat, width, tid, row_flag
+    integer :: failed
+    integer(int64), parameter :: minimum_level_work = 50000_int64
+
+    attempted = .false.
+    flag = LA_OUT_OF_MEMORY_ERROR
+    n = size(this%ordered, 1)
+    allocate(level(n), stat=stat)
+    if (stat /= 0) then
+        attempted = .true.
+        return
+    end if
+    level = 1
+    do i = 1, n
+        k = this%chol_parent(i)
+        if (k > 0) level(k) = max(level(k), level(i)+1)
+    end do
+    levels = maxval(level)
+    allocate(level_ptr(levels+1), level_work(levels), stat=stat)
+    if (stat /= 0) then
+        attempted = .true.
+        return
+    end if
+    level_ptr = 0
+    level_work = 0
+    do i = 1, n
+        level_ptr(level(i)+1) = level_ptr(level(i)+1)+1
+        level_work(level(i)) = level_work(level(i))+1
+        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
+            k = this%chol_rows(p)
+            level_work(level(k)) = level_work(level(k)) + &
+                int(p-this%chol_ptr(i),int64)
+        end do
+    end do
+    threads = min(requested, max(1,maxval(level_ptr(2:))/2))
+    parallel_work = 0
+    do l = 1, levels
+        if (level_ptr(l+1) >= 2*threads .and. &
+            level_work(l) >= minimum_level_work) then
+            parallel_work = parallel_work+level_work(l)
+        end if
+    end do
+    ! Avoid creating a team and extra factor-index arrays when the levels
+    ! contain too little of the estimated work to offset their overhead.
+    if (threads < 2 .or. parallel_work == 0 .or. &
+        parallel_work < sum(level_work)/5) return
+    attempted = .true.
+    allocate(level_rows(n), next(max(n,levels)), row_ptr(n+1), &
+        row_columns(size(this%chol_rows)-n), &
+        row_slots(size(this%chol_rows)-n), work(n,threads), stat=stat)
+    if (stat /= 0) return
+    level_ptr(1) = 1
+    do l = 1, levels
+        level_ptr(l+1) = level_ptr(l+1)+level_ptr(l)
+    end do
+    next(:levels) = level_ptr(:levels)
+    do i = 1, n
+        l = level(i)
+        level_rows(next(l)) = i
+        next(l) = next(l)+1
+    end do
+    row_ptr = 0
+    do i = 1, n
+        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
+            k = this%chol_rows(p)
+            row_ptr(k+1) = row_ptr(k+1)+1
+        end do
+    end do
+    row_ptr(1) = 1
+    do i = 1, n
+        row_ptr(i+1) = row_ptr(i+1)+row_ptr(i)
+    end do
+    next(:n) = row_ptr(:n)
+    do i = 1, n
+        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
+            k = this%chol_rows(p)
+            row_columns(next(k)) = i
+            row_slots(next(k)) = p
+            next(k) = next(k)+1
+        end do
+    end do
+    if (allocated(this%chol_values)) deallocate(this%chol_values)
+    allocate(this%chol_values(size(this%chol_rows)), stat=stat)
+    if (stat /= 0) return
+    at = transpose(this%ordered)
+    work = 0.0d0
+    failed = 0
+    !$omp parallel default(shared) private(l,k,i,tid,row_flag,width) &
+    !$omp num_threads(threads)
+    tid = omp_get_thread_num()+1
+    do l = 1, levels
+        width = level_ptr(l+1)-level_ptr(l)
+        if (width >= 2*threads .and. &
+            level_work(l) >= minimum_level_work) then
+            !$omp do schedule(dynamic,1) reduction(ior:failed)
+            do i = level_ptr(l), level_ptr(l+1)-1
+                k = level_rows(i)
+                call direct_cholesky_row(this, at, k, row_ptr, row_columns, &
+                    row_slots, work(:,tid), row_flag)
+                if (row_flag /= LA_NO_ERROR) failed = 1
+            end do
+            !$omp end do
+        else
+            !$omp single
+            do i = level_ptr(l), level_ptr(l+1)-1
+                k = level_rows(i)
+                call direct_cholesky_row(this, at, k, row_ptr, row_columns, &
+                    row_slots, work(:,tid), row_flag)
+                if (row_flag /= LA_NO_ERROR) then
+                    failed = 1
+                    exit
+                end if
+            end do
+            !$omp end single
+        end if
+        if (failed /= 0) exit
+        ! All threads must observe this level's status before another level
+        ! can set FAILED; otherwise a late reader could skip the next barrier.
+        !$omp barrier
+    end do
+    !$omp end parallel
+    flag = LA_NO_ERROR
+    if (failed /= 0) flag = LA_POSITIVE_DEFINITE_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine direct_cholesky_row(this, at, k, row_ptr, row_columns, row_slots, &
+    work, flag)
+    !! Compute one row using completed descendant rows and private workspace.
+    class(sparse_direct_solver), intent(inout) :: this
+        !! Solver whose completed factor entries are read and row K is written.
+    type(csr_matrix), intent(in) :: at
+        !! Transpose of the ordered coefficient matrix.
+    integer, intent(in) :: k
+        !! Row to factor.
+    integer, intent(in), dimension(:) :: row_ptr
+        !! Pointers into the off-diagonal row lists.
+    integer, intent(in), dimension(:) :: row_columns
+        !! Increasing predecessor columns for every row.
+    integer, intent(in), dimension(:) :: row_slots
+        !! Corresponding positions in the compressed-column factor.
+    real(real64), intent(inout), dimension(:) :: work
+        !! Thread-private, initially zero workspace.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR or LA_POSITIVE_DEFINITE_ERROR.
+    integer :: p, t, i, j, slot
+    real(real64) :: value, diagonal
+
+    do p = at%row_indices(k), at%row_indices(k+1)-1
+        i = at%column_indices(p)
+        if (i <= k) work(i) = at%values(p)
+    end do
+    diagonal = work(k)
+    flag = LA_POSITIVE_DEFINITE_ERROR
+    do t = row_ptr(k), row_ptr(k+1)-1
+        i = row_columns(t)
+        slot = row_slots(t)
+        value = work(i)/this%chol_values(this%chol_ptr(i))
+        if (.not.ieee_is_finite(value)) return
+        do p = this%chol_ptr(i)+1, slot-1
+            j = this%chol_rows(p)
+            work(j) = work(j)-this%chol_values(p)*value
+        end do
+        diagonal = diagonal-value*value
+        this%chol_values(slot) = value
+    end do
+    if (.not.ieee_is_finite(diagonal) .or. diagonal <= 0.0d0) return
+    this%chol_values(this%chol_ptr(k)) = sqrt(diagonal)
+    work(k) = 0.0d0
+    do t = row_ptr(k), row_ptr(k+1)-1
+        work(row_columns(t)) = 0.0d0
     end do
     flag = LA_NO_ERROR
 end subroutine

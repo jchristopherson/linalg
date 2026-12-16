@@ -186,7 +186,7 @@ type(sparse_direct_solver) :: direct
 real(real64), allocatable :: solution(:)
 integer :: status
 
-call direct%analyze(coefficients, status, ordering="rcm", &
+call direct%analyze(coefficients, status, ordering="nd", &
     matrix_type="positive_definite")
 if (status /= LA_NO_ERROR) error stop "Direct analysis failed"
 call direct%factor(coefficients, status)
@@ -200,8 +200,9 @@ if (status /= LA_NO_ERROR) error stop "Direct solve failed"
 Cholesky. SPD input must have a symmetric stored pattern and matching values
 within approximately 100 machine epsilons relative to each entry; numerical
 factorization rejects nonpositive pivots. `ordering` is `"natural"` by
-default or `"rcm"` for reverse Cuthill-McKee on the undirected structure.
-RCM is a bandwidth heuristic and does not guarantee less fill. LU accepts a
+default, `"rcm"` for reverse Cuthill-McKee, or `"nd"` for a recursive
+breadth-first-separator nested-dissection heuristic on the undirected
+structure. Neither heuristic guarantees less fill. LU accepts a
 `pivot_threshold` in `(0,1]`, default 1; it is not applicable to Cholesky.
 `refinement_steps` is nonnegative and defaults to one. The solver owns its
 data, and `factor_nonzeros()` reports L entries for Cholesky or L plus U
@@ -226,10 +227,15 @@ multifrontal PARDISO equivalents. Fill and peak memory can be very large for
 3D problems; neither 500,000-equation performance nor GPU support is
 established. Ordering, factor nonzeros, and total memory must be measured for
 the application. Matrix permutation, coefficient preparation, and residual
-work use guarded OpenMP; factorization and triangular solves are serial.
-OpenMP runtime settings
-control the thread limit, nested teams are avoided, and separately threaded
-BLAS or concurrent application threads may need their own limits.
+work use guarded OpenMP. Cholesky can factor independent elimination-tree
+levels concurrently when a work estimate justifies the extra workspace and
+thread synchronization; otherwise it uses the serial algorithm. Parallel
+levels require additional temporary factor-index arrays and one work vector
+per thread. The ordering and matrix structure determine available parallelism;
+the `"nd"` heuristic does not guarantee speedup. LU factorization and
+triangular solves remain serial. OpenMP runtime settings control the thread
+limit, nested teams are avoided, and separately threaded BLAS or concurrent
+application threads may need their own limits.
 Some internal sparse allocations use the Fortran runtime's default allocation
 failure behavior, so extremely large factorizations may terminate rather than
 return a recoverable status.

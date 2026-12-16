@@ -15,17 +15,21 @@ program test_sparse_direct
     integer, parameter :: n = 12
     type(csr_matrix) :: a, altered
     type(sparse_direct_solver) :: solver
+    type(sparse_direct_solver) :: nested_solver
     real(real64) :: lower(n,n), dense(n,n), exact(n), rhs(n), x(n)
     real(real64) :: pivoted(4,4), px(4), pb(4), py(4)
     real(real64), allocatable, dimension(:) :: concurrent, one_shot, star_rhs, &
         star_x, star_exact, large_rhs, large_x
     real(real64), allocatable, dimension(:,:) :: star
-    integer :: i, p, flag, choice, errors, large_n, left, right, tmp
+    integer :: i, p, flag, choice, errors, large_n, left, right, tmp, j, block
+    integer :: max_threads, bad_row
+    integer, parameter :: block_size = 50, block_count = 128
     integer(int64) :: natural_nnz
-    real(real64) :: tmp_value
+    real(real64) :: tmp_value, saved_diagonal, wi, wj
     character(len=7) :: ordering
 
-    call omp_set_num_threads(min(4,omp_get_max_threads()))
+    max_threads = min(4,omp_get_max_threads())
+    call omp_set_num_threads(max_threads)
     lower = 0.0d0
     do i = 1, n
         lower(i,i) = 2.0d0+real(i,real64)*0.1d0
@@ -170,6 +174,121 @@ program test_sparse_direct
     !$omp end parallel
     if (errors /= 0) error stop 'Concurrent large solves failed'
 
+    ! Independent dense SPD blocks create wide, nontrivial dependency levels.
+    large_n = block_size*block_count
+    altered = create_empty_csr_matrix(large_n,large_n,large_n*block_size)
+    deallocate(large_rhs, large_x)
+    allocate(large_rhs(large_n), large_x(large_n))
+    p = 1
+    do i = 1, large_n
+        altered%row_indices(i) = p
+        block = (i-1)/block_size
+        wi = real(mod(17*i,29)+1,real64)/30.0d0
+        large_rhs(i) = 0.0d0
+        do j = 1, block_size
+            altered%column_indices(p) = block*block_size+j
+            wj = real(mod(17*altered%column_indices(p),29)+1,real64)/30.0d0
+            altered%values(p) = wi*wj
+            if (altered%column_indices(p) == i) &
+                altered%values(p) = altered%values(p)+2.0d0
+            large_rhs(i) = large_rhs(i)+altered%values(p)
+            p = p+1
+        end do
+        if (mod(i,2) == 0) then
+            left = altered%row_indices(i)
+            right = p-1
+            do while (left < right)
+                tmp = altered%column_indices(left)
+                altered%column_indices(left) = altered%column_indices(right)
+                altered%column_indices(right) = tmp
+                tmp_value = altered%values(left)
+                altered%values(left) = altered%values(right)
+                altered%values(right) = tmp_value
+                left = left+1
+                right = right-1
+            end do
+        end if
+    end do
+    altered%row_indices(large_n+1) = p
+    call solver%analyze(altered, flag, ordering='nd', &
+        matrix_type='positive_definite')
+    if (flag /= LA_NO_ERROR) error stop 'Block analysis failed'
+    call omp_set_num_threads(1)
+    call solver%factor(altered, flag)
+    if (flag /= LA_NO_ERROR) error stop 'Serial block factorization failed'
+    call solver%solve(large_rhs, large_x, flag)
+    if (flag /= LA_NO_ERROR .or. maxval(abs(large_x-1.0d0)) > 1.0d-11) &
+        error stop 'Serial block solution is inaccurate'
+    call omp_set_num_threads(max_threads)
+    call solver%factor(altered, flag)
+    if (flag /= LA_NO_ERROR) error stop 'Parallel block factorization failed'
+    call solver%solve(large_rhs, large_x, flag)
+    if (flag /= LA_NO_ERROR .or. maxval(abs(large_x-1.0d0)) > 1.0d-11) &
+        error stop 'Parallel block solution is inaccurate'
+    do choice = 1, 2
+        bad_row = block_size/2
+        if (choice == 2) bad_row = 3*block_size/4
+        do p = altered%row_indices(bad_row), altered%row_indices(bad_row+1)-1
+            if (altered%column_indices(p) == bad_row) exit
+        end do
+        saved_diagonal = altered%values(p)
+        altered%values(p) = 0.0d0
+        call solver%factor(altered, flag)
+        if (flag /= LA_POSITIVE_DEFINITE_ERROR .or. solver%is_factored()) &
+            error stop 'Parallel factorization accepted an indefinite block'
+        altered%values(p) = saved_diagonal
+        call solver%factor(altered, flag)
+        if (flag /= LA_NO_ERROR) error stop 'Parallel block recovery failed'
+    end do
+    errors = 0
+    !$omp parallel default(shared) private(nested_solver,flag,concurrent) &
+    !$omp reduction(+:errors) num_threads(2)
+    allocate(concurrent(large_n))
+    call nested_solver%analyze(altered, flag, ordering='nd', &
+        matrix_type='positive_definite')
+    if (flag == LA_NO_ERROR) call nested_solver%factor(altered, flag)
+    if (flag == LA_NO_ERROR) call nested_solver%solve(large_rhs, concurrent, &
+        flag)
+    if (flag /= LA_NO_ERROR) then
+        errors = errors+1
+    else if (maxval(abs(concurrent-1.0d0)) > 1.0d-11) then
+        errors = errors+1
+    end if
+    deallocate(concurrent)
+    !$omp end parallel
+    if (errors /= 0) error stop 'Nested block factorization failed'
+
+    ! A connected grid exercises recursive separators rather than components.
+    large_n = 18*18
+    altered = create_empty_csr_matrix(large_n,large_n,5*large_n-4*18)
+    deallocate(large_rhs, large_x)
+    allocate(large_rhs(large_n), large_x(large_n))
+    p = 1
+    do i = 1, large_n
+        altered%row_indices(i) = p
+        if (i > 18) call grid_entry(i-18, -1.0d0)
+        if (mod(i-1,18) > 0) call grid_entry(i-1, -1.0d0)
+        call grid_entry(i, 5.0d0)
+        if (mod(i,18) > 0) call grid_entry(i+1, -1.0d0)
+        if (i <= large_n-18) call grid_entry(i+18, -1.0d0)
+        large_rhs(i) = 5.0d0-real(p-altered%row_indices(i)-1,real64)
+    end do
+    altered%row_indices(large_n+1) = p
+    do choice = 1, 2
+        if (choice == 1) then
+            call solver%analyze(altered, flag, ordering='nd', &
+                matrix_type='positive_definite')
+        else
+            call solver%analyze(altered, flag, ordering='nd')
+        end if
+        if (flag /= LA_NO_ERROR) error stop 'Grid ND analysis failed'
+        call solver%factor(altered, flag)
+        if (flag /= LA_NO_ERROR) error stop 'Grid ND factorization failed'
+        call solver%solve(large_rhs, large_x, flag)
+        if (flag /= LA_NO_ERROR .or. maxval(abs(large_x-1.0d0)) > 1.0d-11) &
+            error stop 'Grid ND solution is inaccurate'
+    end do
+
     dense(1,2) = dense(1,2)+1.0d0
     altered = dense_to_csr(dense)
     call solver%analyze(altered, flag, matrix_type='positive_definite')
@@ -228,4 +347,15 @@ program test_sparse_direct
     if (flag /= LA_INVALID_INPUT_ERROR .or. solver%is_analyzed()) &
         error stop 'Invalid ordering was accepted'
     print *, 'Sparse direct solver tests passed.'
+contains
+    subroutine grid_entry(column, value)
+        !! Append one grid coefficient to the current CSR row.
+        integer, intent(in) :: column
+            !! Column index.
+        real(real64), intent(in) :: value
+            !! Coefficient value.
+        altered%column_indices(p) = column
+        altered%values(p) = value
+        p = p+1
+    end subroutine
 end program

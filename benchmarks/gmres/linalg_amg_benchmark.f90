@@ -42,8 +42,9 @@ program linalg_amg_benchmark
     if (mode /= 'amg' .and. mode /= 'ilut' .and. mode /= 'both' .and. &
         mode /= 'lu' .and. mode /= 'chol') &
         error stop 'Mode must be amg, ilut, both, lu, or chol'
-    if (ordering /= 'natural' .and. ordering /= 'rcm') &
-        error stop 'Ordering must be natural or rcm'
+    if (ordering /= 'natural' .and. ordering /= 'rcm' .and. &
+        ordering /= 'nd') &
+        error stop 'Ordering must be natural, rcm, or nd'
     n = grid**3
     nnz = 0
     do k = 1, grid

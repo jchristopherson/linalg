@@ -47,11 +47,12 @@ measurement. This single synthetic run is not a scaling or speedup guarantee.
 
 ### Sparse direct comparison
 
-The same executable also accepts `chol` or `lu`, followed by `natural` or
-`rcm` (default `rcm`), for the reusable sparse direct solver:
+The same executable also accepts `chol` or `lu`, followed by `natural`,
+`rcm` (default), or `nd`, for the reusable sparse direct solver:
 
 ```powershell
 .\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 chol rcm
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 chol nd
 .\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 lu rcm
 ```
 
@@ -66,6 +67,38 @@ The benchmark does not measure peak memory.
 For example, one 20-grid run (8,000 equations, 149,512 input entries) with
 RCM produced 4,842,560 Cholesky L entries and 9,685,120 LU entries. This
 illustrates fill for this particular matrix, not a general memory estimate.
+Cholesky may use OpenMP for sufficiently wide, costly elimination-tree levels;
+it falls back to serial factorization when insufficient work can run in
+parallel. The additional parallel workspace includes two integer arrays for
+off-diagonal factor entries and a real work vector per thread. LU remains
+serial. The `nd` ordering uses breadth-first graph separators, which need not
+be optimal for fill or concurrency.
+
+On one shared Windows machine with gfortran 16.1 Release, one OpenBLAS thread,
+`OMP_DYNAMIC=FALSE`, `OMP_THREAD_LIMIT=4`, and `OMP_MAX_ACTIVE_LEVELS=1`,
+the 20-grid Cholesky example gave:
+
+| Ordering | OpenMP threads | Factor (s) | Factor nnz | True relative residual |
+| --- | ---: | ---: | ---: | ---: |
+| RCM | 1 | 1.66 | 4,842,560 | `5.61e-16` |
+| ND | 1 | 0.93-0.96 | 2,516,859 | `5.66e-16` |
+| ND | 2 | 0.91-1.00 | 2,516,859 | `5.66e-16` |
+| ND | 4 | 0.98-1.04 | 2,516,859 | `5.66e-16` |
+
+These are one RCM run and two ND runs; they demonstrate reduced fill from
+ordering, not multithread scaling. The ND numerical factorization chose the
+serial fallback because too little work was in wide levels. Separate
+50-millisecond process-memory samples for one-thread runs saw peak working
+sets of approximately 76 MB for RCM and 48 MB for ND. These are whole-process
+working-set observations, may miss a late peak, and are not factor-storage
+estimates.
+
+For comparison, a separate synthetic matrix of 256 independent dense
+100-by-100 SPD blocks (`2I + ones`) produced three factorization times of
+0.135-0.151 s with one thread and 0.099-0.107 s with four threads. This
+favorable wide-level example is not representative of a connected 3D
+problem. All results depend on the machine and other workloads; neither
+example establishes performance at 500,000 equations.
 
 ## Existing sparse GMRES benchmark
 

@@ -1,5 +1,105 @@
 # Sparse GMRES benchmark
 
+## 3D elasticity benchmark
+
+`linalg_elasticity_benchmark` compares the library's sparse Cholesky solver,
+elasticity-aware AMG with GMRES, and ILUT with GMRES. It assembles the reduced
+stiffness matrix of an isotropic, fully clamped cube using unit-sized Q1
+hexahedral elements and 2-by-2-by-2 Gauss integration. Young's modulus is 1
+and Poisson's ratio is 0.3. All three displacement components are eliminated
+on the exterior faces. An interior grid of width `g` has `3*g**3` free DOFs:
+`g=56` gives 526,848 and `g=69` gives 985,527.
+
+The right-hand side is `A*x_exact`, with a smooth, nonzero manufactured
+displacement field. Each successful solve is independently checked against
+the true relative residual `1e-8`, and reports its relative solution error.
+The benchmark checks the element matrix's symmetry, rigid translations, and
+uniform-strain energy. Roundoff-sized stencil coefficients are set to zero.
+This tests linear solves, not the complete ARPACK eigensolver or total modal
+analysis time.
+
+Build the release benchmark with `BUILD_LINALG_BENCHMARKS=ON`, then select one
+method per process:
+
+```powershell
+cmake --preset gfortran-release-static -DBUILD_LINALG_BENCHMARKS=ON
+cmake --build build\gfortran-release-static --target linalg_elasticity_benchmark
+$env:OMP_NUM_THREADS = '4'
+.\build\gfortran-release-static\benchmarks\gmres\linalg_elasticity_benchmark.exe 56 amg
+```
+
+The executable accepts `amg`, `ilut`, or `chol`. AMG uses rigid-body candidates
+constructed from the node coordinates. ILUT uses a `1e-3` drop tolerance.
+Both iterative methods use restarted GMRES with restart 30, a 300-product
+budget, and relative tolerance `1e-8`. Cholesky uses nested dissection and the
+library's default one refinement step. Setup timings include ILUT factor
+construction and preconditioner copying or AMG hierarchy construction;
+Cholesky reports symbolic analysis separately. The time to construct GMRES's
+owned CSR operator is reported separately. Matrix assembly and right-hand
+side construction are timed separately and excluded from solver timings.
+
+On Windows, the companion runner isolates each configuration and records
+per-case output plus a CSV containing elapsed time, exit status, and sampled
+working-set memory. A Windows job object enforces a process committed-memory
+limit before execution and records peak committed memory. For example:
+
+```powershell
+.\benchmarks\gmres\run_elasticity_benchmark.ps1 `
+    -Executable (Resolve-Path .\build\gfortran-release-static\benchmarks\gmres\linalg_elasticity_benchmark.exe) `
+    -OutputDirectory C:\benchmark-results\elasticity
+```
+
+The default sweep tests grids 56 and 69, all three methods, and 1, 2, 4, and 8
+OpenMP threads. It uses a 600-second per-process time limit, a 4096 MiB
+committed-memory limit, and a 1536 MiB available-physical-memory reserve. The
+limits include assembly and can be changed through `MaxSeconds`,
+`MaxPrivateMiB`, and `MinFreeMiB`. A case stopped by a limit is reported as
+such, not as a successful solve. The job object may cause an allocation to fail
+before the process reaches the cap. The time and available-memory safeguards
+are sampled and may miss brief excursions. Run on a machine with sufficient
+headroom, and choose lower limits when sharing it. Output files are not
+overwritten. Set the runtime library path before running; the runner fixes
+OpenMP dynamic teams off and limits OpenBLAS/MKL to one thread.
+
+The direct factorization and AMG hierarchy can require substantially more
+memory than the input matrix. Their scalability, the relative method timings,
+and any benefit from additional threads must be measured for each workload.
+
+### Example results
+
+The following are single runs on Windows with an Intel i7-4790K (four physical
+cores, eight logical threads), 16 GiB RAM, GNU Fortran 15.2.0 with `-O3`, and
+the local `C:\LAPACK` BLAS/LAPACK libraries. OpenMP dynamic teams were
+disabled and processor binding was requested. Each process had a 4096 MiB
+Windows job committed-memory limit and a 600-second time limit. Other activity
+on the shared machine was not controlled.
+
+| DOFs | Threads | ILUT setup (s) | GMRES solve (s) | Peak commit (MiB) |
+|---:|---:|---:|---:|---:|
+| 526,848 | 1 | 21.289 | 10.025 | 2,173.6 |
+| 526,848 | 2 | 21.165 | 9.657 | 2,173.5 |
+| 526,848 | 4 | 21.173 | 9.712 | 2,173.7 |
+| 526,848 | 8 | 21.136 | 9.677 | 2,173.8 |
+| 985,527 | 1 | 40.199 | 25.497 | 4,087.8 |
+| 985,527 | 2 | 40.890 | 25.552 | 4,087.8 |
+| 985,527 | 4 | 40.552 | 24.594 | 4,087.9 |
+| 985,527 | 8 | 40.529 | 24.598 | 4,088.3 |
+
+These ILUT solves took 49 and 62 matrix applications, respectively; their
+true relative residuals were `7.27e-9` and `7.76e-9`. The larger case was
+within 9 MiB of the process limit. Neither the elasticity AMG nor the direct
+solver completed setup at either size or any thread count: AMG returned status
+105 during hierarchy construction; Cholesky returned status 105 during
+symbolic analysis under the cap. Status 105 includes allocation and
+index-capacity failures, so it does not by itself identify the cause. The
+AMG job peaks were about 2,135 and 2,476 MiB, respectively; a peak below the
+cap does not rule out a rejected larger allocation. No end-to-end speed
+comparison with those methods is possible from these runs.
+
+An earlier preliminary Cholesky trial used sampling alone and briefly reached
+about 8,846 MiB committed before it was stopped. It is excluded from the table;
+the reported sweep used the operating-system-enforced limit.
+
 ## 3D finite-element AMG benchmark
 
 `linalg_amg_benchmark` assembles the interior of a uniform-grid trilinear

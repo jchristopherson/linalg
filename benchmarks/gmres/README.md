@@ -15,8 +15,6 @@ displacement field. Each successful solve is independently checked against
 the true relative residual `1e-8`, and reports its relative solution error.
 The benchmark checks the element matrix's symmetry, rigid translations, and
 uniform-strain energy. Roundoff-sized stencil coefficients are set to zero.
-This tests linear solves, not the complete ARPACK eigensolver or total modal
-analysis time.
 
 Build the release benchmark with `BUILD_LINALG_BENCHMARKS=ON`, then select one
 method per process:
@@ -73,7 +71,7 @@ and any benefit from additional threads must be measured for each workload.
 
 The following are single runs on Windows with an Intel i7-4790K (four physical
 cores, eight logical threads), 16 GiB RAM, GNU Fortran 15.2.0 with `-O3`, and
-the local `C:\LAPACK` BLAS/LAPACK libraries. OpenMP dynamic teams were
+the local BLAS/LAPACK libraries. OpenMP dynamic teams were
 disabled and processor binding was requested. Each process had a 4096 MiB
 Windows job committed-memory limit and a 600-second time limit. Other activity
 on the shared machine was not controlled.

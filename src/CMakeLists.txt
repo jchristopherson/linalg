@@ -103,10 +103,15 @@ set(LINALG_SOURCES
     ${dir}/linalg_types.f90
     ${dir}/linalg_linear_operators.f90
     ${dir}/linalg_iterative_solvers.f90
+    ${dir}/linalg_amg.f90
     ${dir}/kernels/linalg_sparse_kernels.f90
     ${dir}/krylov/linalg_gmres.f90
 )
 list(APPEND LINALG_SOURCES ${QRUPDATE_SOURCES})
+if(LINALG_ENABLE_MKL_PARDISO)
+    list(APPEND LINALG_SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/../optional/linalg_pardiso.f90)
+endif()
 set(LINALG_SOURCES ${LINALG_SOURCES} PARENT_SCOPE)
 
 # OpenMP is required: the sparse matvec, level-scheduled triangular solves,
@@ -125,12 +130,9 @@ target_link_libraries(
 if (CMAKE_Fortran_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
     target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:-fopenmp>)
     target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:-fopenmp>)
-elseif (CMAKE_Fortran_COMPILER_ID MATCHES "Intel|IntelLLVM")
+elseif (CMAKE_Fortran_COMPILER_ID MATCHES "Intel|IntelLLVM" AND NOT WIN32)
     target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:-qopenmp>)
     target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:-qopenmp>)
-elseif (MSVC)
-    target_compile_options(${PROJECT_NAME} PUBLIC $<$<COMPILE_LANGUAGE:Fortran>:/openmp>)
-    target_link_options(${PROJECT_NAME} PUBLIC $<$<LINK_LANGUAGE:Fortran>:/openmp>)
 endif()
 set_target_properties(
     ${PROJECT_NAME}

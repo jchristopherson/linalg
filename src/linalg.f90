@@ -19,6 +19,7 @@ module linalg
     use linalg_types
     use linalg_linear_operators
     use linalg_iterative_solvers
+    use linalg_amg
     use linalg_gmres
     use linalg_sparse_kernels
 end module

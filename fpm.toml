@@ -1,5 +1,5 @@
 name = "linalg"
-version = "4.0.4"
+version = "4.1.0"
 license = "MIT"
 author = "Jason Christopherson"
 maintainer = "Jason Christopherson"
@@ -33,3 +33,13 @@ auto-tests = false
 name = "linalg_test"
 source-dir = "tests"
 main = "linalg_test.f90"
+
+[[test]]
+name = "amg_test"
+source-dir = "tests"
+main = "test_amg.f90"
+
+[[test]]
+name = "sparse_direct_test"
+source-dir = "tests"
+main = "test_sparse_direct.f90"

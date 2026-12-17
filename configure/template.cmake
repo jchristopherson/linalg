@@ -2,6 +2,23 @@
 
 include(CMakeFindDependencyMacro)
 
+if(@LINALG_ENABLE_MKL_PARDISO@)
+  set(MKL_INTERFACE lp64)
+  set(MKL_THREADING intel_thread)
+  set(MKL_LINK dynamic)
+  find_dependency(MKL CONFIG)
+  if(NOT TARGET BLAS::BLAS)
+    add_library(BLAS::BLAS INTERFACE IMPORTED)
+    set_target_properties(BLAS::BLAS PROPERTIES
+      INTERFACE_LINK_LIBRARIES MKL::MKL)
+  endif()
+  if(NOT TARGET LAPACK::LAPACK)
+    add_library(LAPACK::LAPACK INTERFACE IMPORTED)
+    set_target_properties(LAPACK::LAPACK PROPERTIES
+      INTERFACE_LINK_LIBRARIES MKL::MKL)
+  endif()
+endif()
+
 if(NOT TARGET OpenMP::OpenMP_Fortran)
   find_dependency(OpenMP COMPONENTS Fortran)
 endif()

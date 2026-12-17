@@ -36,6 +36,10 @@ endif()
 
 # Build the tests
 add_executable(linalg_test ${linalg_test_sources})
+if(WIN32 AND CMAKE_Fortran_COMPILER_ID MATCHES "Intel|IntelLLVM")
+    # The existing aggregate test driver exceeds the default Windows stack.
+    target_link_options(linalg_test PRIVATE "/Qoption,link,/STACK:33554432")
+endif()
 target_link_libraries(
     linalg_test
     linalg 
@@ -54,21 +58,55 @@ target_link_libraries(test_triangular_schedule PRIVATE linalg)
 add_test(NAME triangular_schedule COMMAND test_triangular_schedule)
 add_test(NAME triangular_schedule_bad_work COMMAND test_triangular_schedule negative)
 set_tests_properties(triangular_schedule_bad_work PROPERTIES WILL_FAIL TRUE)
+add_executable(test_amg test_amg.f90)
+target_link_libraries(test_amg PRIVATE linalg)
+add_test(NAME amg COMMAND test_amg)
+add_executable(test_sparse_direct test_sparse_direct.f90)
+target_link_libraries(test_sparse_direct PRIVATE linalg)
+add_test(NAME sparse_direct COMMAND test_sparse_direct)
+if(LINALG_ENABLE_MKL_PARDISO)
+    add_executable(test_pardiso ../optional/test_pardiso.f90)
+    target_link_libraries(test_pardiso PRIVATE linalg)
+    add_test(NAME pardiso COMMAND test_pardiso)
+endif()
 if (${BUILD_SHARED_LIBS} AND WIN32)
     add_custom_command(
         TARGET test_checked_eigen POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy
-        $<TARGET_RUNTIME_DLLS:test_checked_eigen>
+        $<FILTER:$<TARGET_RUNTIME_DLLS:test_checked_eigen>,EXCLUDE,mkl_[^/]*\\.dll$>
         $<TARGET_FILE_DIR:test_checked_eigen>
         COMMAND_EXPAND_LISTS
     )
     add_custom_command(
         TARGET test_triangular_schedule POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy
-        $<TARGET_RUNTIME_DLLS:test_triangular_schedule>
+        $<FILTER:$<TARGET_RUNTIME_DLLS:test_triangular_schedule>,EXCLUDE,mkl_[^/]*\\.dll$>
         $<TARGET_FILE_DIR:test_triangular_schedule>
         COMMAND_EXPAND_LISTS
     )
+    add_custom_command(
+        TARGET test_amg POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+        $<FILTER:$<TARGET_RUNTIME_DLLS:test_amg>,EXCLUDE,mkl_[^/]*\\.dll$>
+        $<TARGET_FILE_DIR:test_amg>
+        COMMAND_EXPAND_LISTS
+    )
+    add_custom_command(
+        TARGET test_sparse_direct POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+        $<FILTER:$<TARGET_RUNTIME_DLLS:test_sparse_direct>,EXCLUDE,mkl_[^/]*\\.dll$>
+        $<TARGET_FILE_DIR:test_sparse_direct>
+        COMMAND_EXPAND_LISTS
+    )
+    if(LINALG_ENABLE_MKL_PARDISO)
+        add_custom_command(
+            TARGET test_pardiso POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy
+            $<FILTER:$<TARGET_RUNTIME_DLLS:test_pardiso>,EXCLUDE,mkl_[^/]*\\.dll$>
+            $<TARGET_FILE_DIR:test_pardiso>
+            COMMAND_EXPAND_LISTS
+        )
+    endif()
 endif()
 
 # Pure function APIs report invalid input with ERROR STOP in isolated processes.
@@ -118,7 +156,7 @@ if (${BUILD_SHARED_LIBS} AND WIN32)
         TARGET linalg_test
         POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy
-        $<TARGET_RUNTIME_DLLS:linalg_test> 
+        $<FILTER:$<TARGET_RUNTIME_DLLS:linalg_test>,EXCLUDE,mkl_[^/]*\\.dll$>
         $<TARGET_FILE_DIR:linalg_test>
         COMMAND_EXPAND_LISTS
     )

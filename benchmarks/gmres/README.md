@@ -1,5 +1,418 @@
 # Sparse GMRES benchmark
 
+## 3D elasticity benchmark
+
+`linalg_elasticity_benchmark` compares the library's sparse Cholesky solver,
+elasticity-aware AMG with GMRES, and ILUT with GMRES. It assembles the reduced
+stiffness matrix of an isotropic, fully clamped cube using unit-sized Q1
+hexahedral elements and 2-by-2-by-2 Gauss integration. Young's modulus is 1
+and Poisson's ratio is 0.3. All three displacement components are eliminated
+on the exterior faces. An interior grid of width `g` has `3*g**3` free DOFs:
+`g=44` gives 255,552, `g=56` gives 526,848, and `g=69` gives 985,527.
+
+The right-hand side is `A*x_exact`, with a smooth, nonzero manufactured
+displacement field. Each successful solve is independently checked against
+the true relative residual `1e-8`, and reports its relative solution error.
+The benchmark checks the element matrix's symmetry, rigid translations, and
+uniform-strain energy. Roundoff-sized stencil coefficients are set to zero.
+
+Build the release benchmark with `BUILD_LINALG_BENCHMARKS=ON`, then select one
+method per process:
+
+```powershell
+cmake --preset gfortran-release-static -DBUILD_LINALG_BENCHMARKS=ON
+cmake --build build\gfortran-release-static --target linalg_elasticity_benchmark
+$env:OMP_NUM_THREADS = '4'
+.\build\gfortran-release-static\benchmarks\gmres\linalg_elasticity_benchmark.exe 56 amg
+```
+
+The executable accepts `amg`, `amg-indexed`, `amg-scatter`, `ilut`,
+`chol`, `chol-geo`, `chol-compact`, or `chol-geo-compact`. With
+`LINALG_ENABLE_MKL_PARDISO=ON`, it also accepts `pardiso` for oneMKL's
+positive-definite direct solver. The AMG methods
+respectively select a stored transpose, an indexed
+transpose, or scatter restriction. All use rigid-body candidates constructed
+from the node coordinates. ILUT uses a `1e-3` drop tolerance.
+Both iterative methods use restarted GMRES with restart 30, a 300-product
+budget, and relative tolerance `1e-8`. Cholesky uses nested dissection and the
+library's default one refinement step. `chol-geo` uses a benchmark-specific
+geometric nested-dissection permutation: it groups the three displacement DOFs
+at each node and recursively splits the longest coordinate axis with a
+one-node separator plane. This exploits the regular mesh and is not a general
+unstructured-mesh ordering. The `-compact` variants request the reduced
+parallel factor workspace. The benchmark reports whether that path was
+actually selected. Setup timings include ILUT factor
+construction and preconditioner copying or AMG hierarchy construction;
+Cholesky reports symbolic analysis separately. The time to construct GMRES's
+owned CSR operator is reported separately. Matrix assembly and right-hand
+side construction are timed separately and excluded from solver timings.
+
+On Windows, the companion runner isolates each configuration and records
+per-case output plus a CSV containing elapsed time, exit status, and sampled
+working-set memory. A Windows job object enforces a process committed-memory
+limit before execution and records peak committed memory. For example:
+
+```powershell
+.\benchmarks\gmres\run_elasticity_benchmark.ps1 `
+    -Executable (Resolve-Path .\build\gfortran-release-static\benchmarks\gmres\linalg_elasticity_benchmark.exe) `
+    -OutputDirectory C:\benchmark-results\elasticity
+```
+
+The default sweep tests grids 44, 56, and 69, the three solver methods, and
+1, 2, 4, and 8 OpenMP threads. It uses a 600-second per-process time limit,
+a 4096 MiB committed-memory limit, and a 1536 MiB available-physical-memory
+reserve. The limits include assembly and can be changed through `MaxSeconds`,
+`MaxPrivateMiB`, and `MinFreeMiB`. A case stopped by a limit is reported as
+such, not as a successful solve. The job object may cause an allocation to fail
+before the process reaches the cap. The time and available-memory safeguards
+are sampled and may miss brief excursions. Run on a machine with sufficient
+headroom, and choose lower limits when sharing it. Output files are not
+overwritten. Set the runtime library path before running; the runner disables
+dynamic teams and limits OpenBLAS/MKL to one thread for the native and
+iterative methods. For `pardiso`, it sets `MKL_NUM_THREADS` to the requested
+thread count and disables MKL dynamic threading. The reported OpenMP team
+size is not an independent measurement of PARDISO's internal thread usage.
+To compare the three restriction strategies, pass
+`-Methods amg,amg-indexed,amg-scatter` to the runner.
+Use `-MaxPrivateMiB 6144` to raise the process limit to 6 GiB when the machine
+has sufficient headroom.
+
+The direct factorization and AMG hierarchy can require substantially more
+memory than the input matrix. Their scalability, the relative method timings,
+and any benefit from additional threads must be measured for each workload.
+
+### oneMKL PARDISO comparison
+
+These are single runs on the same shared Windows machine described below,
+using Intel Fortran 2026.2.1, oneMKL 2026.2, and a release build. Each run
+had the 6144 MiB process commit cap, 600-second limit, and 1536 MiB physical
+memory reserve. Unlike the native and iterative runs below, this build used
+Intel Fortran and oneMKL rather than GNU Fortran and the local BLAS; timings
+are therefore not a controlled compiler or library comparison.
+Analysis time includes CSR validation, sorting, and conversion for PARDISO.
+
+| DOFs | Requested threads | Analysis (s) | Factor (s) | Solve (s) | Peak commit (MiB) |
+|---:|---:|---:|---:|---:|---:|
+| 255,552 | 1 | 5.483 | 38.649 | 0.868 | 3,709.3 |
+| 255,552 | 2 | 3.851 | 24.856 | 0.730 | 3,760.1 |
+| 255,552 | 4 | 2.807 | 18.073 | 0.661 | 3,867.4 |
+| 255,552 | 8 | 3.164 | 21.143 | 0.968 | 4,026.1 |
+
+All four 255,552-DOF solves passed the residual check; their true relative
+residuals were approximately `4.6e-14`. At 526,848 DOFs, analysis completed
+but PARDISO returned `-2` (insufficient memory) in factorization for every
+thread count. At 985,527 DOFs it returned `-2` during analysis for every
+thread count. The job limit can reject an allocation before the measured
+peak reaches 6144 MiB. These failures do not establish the uncapped memory
+requirement.
+
+### Original example results
+
+The following are single runs on Windows with an Intel i7-4790K (four physical
+cores, eight logical threads), 16 GiB RAM, GNU Fortran 15.2.0 with `-O3`, and
+the local BLAS/LAPACK libraries. OpenMP dynamic teams were
+disabled and processor binding was requested. Each process had a 4096 MiB
+Windows job committed-memory limit and a 600-second time limit. Other activity
+on the shared machine was not controlled.
+
+| DOFs | Threads | ILUT setup (s) | GMRES solve (s) | Peak commit (MiB) |
+|---:|---:|---:|---:|---:|
+| 526,848 | 1 | 21.289 | 10.025 | 2,173.6 |
+| 526,848 | 2 | 21.165 | 9.657 | 2,173.5 |
+| 526,848 | 4 | 21.173 | 9.712 | 2,173.7 |
+| 526,848 | 8 | 21.136 | 9.677 | 2,173.8 |
+| 985,527 | 1 | 40.199 | 25.497 | 4,087.8 |
+| 985,527 | 2 | 40.890 | 25.552 | 4,087.8 |
+| 985,527 | 4 | 40.552 | 24.594 | 4,087.9 |
+| 985,527 | 8 | 40.529 | 24.598 | 4,088.3 |
+
+These original runs used the stored-transpose AMG implementation, before the
+restriction prototypes below. The ILUT solves took 49 and 62 matrix
+applications, respectively; their true relative residuals were `7.27e-9`
+and `7.76e-9`. The larger case was
+within 9 MiB of the process limit. Neither the elasticity AMG nor the direct
+solver completed setup at either size or any thread count: AMG returned status
+105 during hierarchy construction; Cholesky returned status 105 during
+symbolic analysis under the cap. Status 105 includes allocation and
+index-capacity failures, so it does not by itself identify the cause. The
+AMG job peaks were about 2,135 and 2,476 MiB, respectively; a peak below the
+cap does not rule out a rejected larger allocation. A subsequent one-thread
+trace identified conservative sparse-product index-capacity checks as the
+AMG failure sites in these original runs. No end-to-end speed comparison with
+those methods is possible from these runs.
+
+An earlier preliminary Cholesky trial used sampling alone and briefly reached
+about 8,846 MiB committed before it was stopped. It is excluded from the table;
+the reported sweep used the operating-system-enforced limit.
+
+### AMG setup memory comparison
+
+The following single-thread runs compare the original hierarchy setup with
+checked exact sparse-product counts and shorter-lived setup intermediates.
+They use the same machine, compiler, workload, and process limits described
+above. Peak commit includes the whole process, not just AMG setup. Other
+activity on the shared machine was not controlled.
+
+| DOFs | Original peak (MiB) | Updated peak (MiB) | Original setup (s) | Updated setup (s) |
+|---:|---:|---:|---:|---:|
+| 24,000 | 169.7 | 137.6 | 1.861 | 1.727 |
+| 98,304 | 798.3 | 679.1 | 12.642 | 11.911 |
+
+Both versions converged in 21 and 25 matrix applications, respectively,
+with true relative residuals `9.19e-9` and `6.83e-9`. These are single-run
+observations, not general performance guarantees.
+
+At 526,848 and 985,527 DOFs the updated setup progressed beyond the previous
+conservative checks but still returned status 105 under the 4096 MiB process
+limit, with peak commits of 4,052.9 and 3,986.1 MiB. Status 105 does not
+distinguish a failed allocation from an actual CSR index-capacity limit; the
+peak alone does not establish which occurred. Neither case reached a solve.
+
+### Restriction strategy prototypes
+
+The following single runs compare the default stored transpose with the
+experimental indexed and scatter restrictions on the same machine and with
+the same process limits as above. The problem has 98,304 DOFs. Peak commit
+is for the whole process; setup and solve times exclude matrix assembly.
+Other activity on the shared machine was not controlled.
+
+| Restriction | Threads | Setup (s) | Solve (s) | Peak commit (MiB) |
+|---|---:|---:|---:|---:|
+| Transpose | 1 | 12.210 | 1.587 | 679.0 |
+| Transpose | 2 | 12.987 | 1.213 | 679.0 |
+| Transpose | 4 | 12.236 | 1.105 | 679.0 |
+| Transpose | 8 | 12.410 | 1.112 | 679.4 |
+| Indexed | 1 | 12.879 | 2.083 | 647.3 |
+| Indexed | 2 | 12.548 | 1.408 | 647.4 |
+| Indexed | 4 | 13.230 | 1.323 | 647.6 |
+| Indexed | 8 | 13.409 | 1.222 | 647.5 |
+| Scatter | 1 | 12.968 | 1.622 | 614.4 |
+| Scatter | 2 | 12.468 | 1.231 | 614.5 |
+| Scatter | 4 | 12.491 | 1.126 | 614.6 |
+| Scatter | 8 | 13.043 | 1.109 | 615.4 |
+
+Persistent hierarchy array payloads were 483.4, 448.6, and 378.9 MiB,
+respectively, excluding temporary and per-application workspace. All runs
+used 25 matrix applications and had a true relative residual of `6.83e-9`.
+These single observations are not general performance guarantees.
+
+For 526,848 DOFs, the same comparison produced:
+
+| Restriction | Threads | Setup (s) | Solve (s) | Peak commit (MiB) | Result |
+|---|---:|---:|---:|---:|---|
+| Transpose | 1 | - | - | 4,052.8 | Setup status 105 |
+| Transpose | 2 | - | - | 4,052.8 | Setup status 105 |
+| Transpose | 4 | - | - | 4,052.9 | Setup status 105 |
+| Transpose | 8 | - | - | 4,053.1 | Setup status 105 |
+| Indexed | 1 | 122.093 | 17.405 | 4,004.1 | Success |
+| Indexed | 2 | 121.311 | 11.780 | 4,004.2 | Success |
+| Indexed | 4 | 120.085 | 10.506 | 4,004.3 | Success |
+| Indexed | 8 | 120.044 | 9.946 | 4,004.5 | Success |
+| Scatter | 1 | 119.957 | 12.653 | 3,820.9 | Success |
+| Scatter | 2 | 120.091 | 8.867 | 3,820.9 | Success |
+| Scatter | 4 | 119.705 | 8.688 | 3,821.0 | Success |
+| Scatter | 8 | 119.143 | 8.580 | 3,821.1 | Success |
+
+The indexed and scatter hierarchies contained 2,823.1 and 2,393.7 MiB of
+persistent arrays, respectively. All successful runs used 31 matrix
+applications and had a true relative residual of `9.22e-9`. The failed
+transpose runs did not reach the same setup phase as the successful runs, so
+their peaks are not a direct measure of memory savings.
+
+At 985,527 DOFs, all three strategies returned status 105 during setup at
+every thread count. Status 105 includes allocation failures and CSR
+index-capacity exhaustion; these runs did not establish the precise cause.
+A peak below the 4096 MiB process limit does not rule out a rejected larger
+allocation. These are single runs on a shared machine, not performance
+guarantees.
+
+### Six-GiB elasticity sweep
+
+The following single runs use the same machine and workload described above,
+with a 6144 MiB process commit limit, a 600-second per-case time limit, and
+a 1536 MiB sampled free-memory reserve. Setup and peak are for one thread;
+solve times are shown for each requested thread count. Setup and solve times
+exclude matrix assembly and GMRES operator construction. Peak commit covers
+the entire process, including setup and solve.
+
+| DOFs | Method | Setup 1t (s) | Peak 1t (MiB) | Solve 1t (s) | Solve 2t (s) | Solve 4t (s) | Solve 8t (s) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 255,552 | AMG transpose | 45.967 | 1,928.1 | 5.168 | 3.695 | 3.494 | 3.118 |
+| 255,552 | AMG indexed | 45.237 | 1,841.5 | 6.677 | 4.769 | 4.298 | 4.000 |
+| 255,552 | AMG scatter | 47.392 | 1,754.3 | 5.439 | 3.823 | 3.562 | 3.497 |
+| 255,552 | ILUT | 10.059 | 1,046.3 | 3.802 | 3.680 | 3.722 | 3.603 |
+| 255,552 | Cholesky | - | 3,262.0 | - | - | - | - |
+| 526,848 | AMG transpose | 116.986 | 4,188.3 | 12.737 | 9.163 | 7.990 | 8.464 |
+| 526,848 | AMG indexed | 118.824 | 4,004.1 | 17.109 | 11.838 | 10.528 | 9.922 |
+| 526,848 | AMG scatter | 119.255 | 3,821.0 | 12.565 | 8.815 | 9.346 | 8.586 |
+| 526,848 | ILUT | 21.322 | 2,173.5 | 10.111 | 9.765 | 9.846 | 9.661 |
+| 526,848 | Cholesky | - | 1,322.2 | - | - | - | - |
+| 985,527 | AMG transpose | - | 5,978.9 | - | - | - | - |
+| 985,527 | AMG indexed | - | 6,058.8 | - | - | - | - |
+| 985,527 | AMG scatter | - | 5,803.9 | - | - | - | - |
+| 985,527 | ILUT | 40.325 | 4,087.9 | 25.654 | 24.589 | 24.553 | 24.324 |
+| 985,527 | Cholesky | - | 2,491.4 | - | - | - | - |
+
+Cholesky returned status 105 during factorization at 255,552 DOFs and during
+symbolic analysis at both larger sizes, at every thread count. At 985,527
+DOFs, each AMG strategy returned status 105 during setup at every thread
+count. These failures did not reach a solve; failed-run peaks are not
+directly comparable with successful-run peaks. Status 105 includes allocation
+and index-capacity failures and does not by itself identify the cause. The
+job limit can reject an allocation even when the reported peak is below the
+cap.
+
+The successful AMG runs used 28 and 31 matrix applications at the two smaller
+sizes, respectively; ILUT used 40, 49, and 62 at the three sizes. All
+successful solves passed the `1e-8` true relative residual check. No runs were
+stopped by the time or sampled memory-reserve safeguards. These single runs on
+a shared machine are not general performance guarantees.
+
+### Cholesky ordering and workspace investigation
+
+The following single runs use the Windows machine, compiler, thread controls,
+and 6144 MiB process cap described above. Analysis counts the exact symbolic
+lower-factor entries before allocation. The payload estimate below contains
+only factor row indices, column pointers, and values; it excludes matrix
+copies, numerical workspace, and runtime overhead.
+
+| DOFs | Ordering | Predicted L entries | Factor payload (GiB) | Result, 1 thread |
+|---:|---|---:|---:|---|
+| 255,552 | Graph ND | 687,313,384 | 7.68 | Factor value allocation failed |
+| 255,552 | Geometric ND | 327,152,139 | 3.66 | Factorization exceeded 600 s |
+| 526,848 | Graph ND | 1,968,395,671 | 22.00 | Factor row-index allocation failed |
+| 526,848 | Geometric ND | 894,194,579 | 10.00 | Factor value allocation failed |
+| 985,527 | Graph ND | 4,733,774,745 | 52.91 | Factor pointer capacity exceeded |
+| 985,527 | Geometric ND | 2,137,795,314 | 23.90 | Factor row-index allocation failed |
+
+The 255,552-DOF geometric run reached a 4,392.1 MiB process peak before
+the time limit; it did not finish, so neither its full memory requirement nor
+its residual is known. Allocation failures were observed under the 6 GiB job
+limit and do not alone prove that the job limit, rather than another system
+commit limit, caused them.
+
+The ordering benefit was also measured on smaller meshes, with four requested
+threads. Both runs completed and verified the true relative residual.
+
+| DOFs | Ordering | Factor entries | Analysis (s) | Factor (s) | Peak commit (MiB) |
+|---:|---|---:|---:|---:|---:|
+| 24,000 | Graph ND | 22,494,863 | 0.368 | 23.656 | 315.7 |
+| 24,000 | Geometric ND | 11,363,217 | 0.145 | 5.789 | 188.1 |
+| 65,856 | Graph ND | 101,826,949 | 1.650 | 206.291 | 1,328.9 |
+| 65,856 | Geometric ND | 48,047,379 | 0.648 | 43.304 | 712.3 |
+
+For the 24,000-DOF mesh, both orderings selected the serial numerical path
+despite requesting four threads; compact workspace consequently did not
+change its allocation. To exercise the parallel path separately, a synthetic
+block-diagonal SPD problem with 512 dense 128-by-128 blocks and 4,227,072
+factor entries was measured at four threads. Standard versus compact
+workspace used 504.9 versus 489.0 MiB peak process commit and 0.458 versus
+0.573 seconds for factorization; both had a `3.98e-16` true relative residual.
+This independent-block workload is not representative of a connected
+elasticity mesh, and the difference in single-run times is not a general
+performance guarantee.
+
+## 3D finite-element AMG benchmark
+
+`linalg_amg_benchmark` assembles the interior of a uniform-grid trilinear
+hexahedral finite-element diffusion operator with homogeneous Dirichlet
+boundaries. It compares fixed smoothed-aggregation AMG and ILUT with the same
+right-preconditioned GMRES tolerance, manufactured solution, and initial
+guess. It prints setup and solve times, matvec and preconditioner counts,
+verified true residual, solution error, hierarchy/factor nonzeros, and
+estimated persistent array payload.
+
+```powershell
+$env:OMP_NUM_THREADS = "4"
+$env:OMP_MAX_ACTIVE_LEVELS = "1"
+$env:OPENBLAS_NUM_THREADS = "1"
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 32 both
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 81 both
+```
+
+The arguments are the number of interior grid points per axis (default 32)
+and `amg`, `ilut`, or `both` (default `both`). Grid 81 has 531,441 unknowns.
+The benchmark checks convergence but does not measure peak memory. The reported
+AMG storage includes interpolation; ILUT storage includes the factor arrays
+and upper-row pointers. Both exclude allocation metadata, setup temporaries,
+and per-solve workspace. The ILUT adapter also owns a copy of the factors and
+schedule data, which are excluded from its reported factor-array storage.
+Use repeated,
+controlled runs and representative application matrices before drawing
+performance conclusions. Setup currently uses serial sparse products and
+greedy aggregation. Runtime, memory, and convergence can change substantially
+with coefficients, matrix ordering, and hardware.
+
+On one Windows/gfortran 16.1 Release run with four OpenMP threads,
+`OMP_DYNAMIC=FALSE`, `OMP_MAX_ACTIVE_LEVELS=1`, and one OpenBLAS thread,
+grid 81 produced the following illustrative results:
+
+| Method | Setup (s) | Solve (s) | Matvecs / applies | True relative residual |
+| --- | ---: | ---: | ---: | ---: |
+| AMG | 13.07 | 1.04 | 13 / 11 | `6.42e-9` |
+| ILUT | 21.01 | 3.64 | 36 / 33 | `8.60e-9` |
+
+AMG reported 940,931,260 persistent hierarchy-array bytes and ILUT reported
+275,048,448 factor-array bytes. These figures have the exclusions described
+above and are not peak-memory measurements. AMG was released before the ILUT
+measurement. This single synthetic run is not a scaling or speedup guarantee.
+
+### Sparse direct comparison
+
+The same executable also accepts `chol` or `lu`, followed by `natural`,
+`rcm` (default), or `nd`, for the reusable sparse direct solver:
+
+```powershell
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 chol rcm
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 chol nd
+.\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 lu rcm
+```
+
+It reports analysis, factorization, and solve-with-refinement times, factor
+nonzeros, true residual, and solution error. Cholesky counts only L; LU counts
+L and U including the unit L diagonal. Analysis builds the Cholesky symbolic
+pattern, while LU discovers numerical fill during factorization. These scalar
+algorithms can consume far more memory than the input matrix on 3D grids:
+start small and inspect factor fill before increasing the grid. In particular,
+do not assume that the 81-grid iterative benchmark fits for direct solves.
+The benchmark does not measure peak memory.
+For example, one 20-grid run (8,000 equations, 149,512 input entries) with
+RCM produced 4,842,560 Cholesky L entries and 9,685,120 LU entries. This
+illustrates fill for this particular matrix, not a general memory estimate.
+Cholesky may use OpenMP for sufficiently wide, costly elimination-tree levels;
+it falls back to serial factorization when insufficient work can run in
+parallel. The additional parallel workspace includes two integer arrays for
+off-diagonal factor entries and a real work vector per thread. LU remains
+serial. The `nd` ordering uses breadth-first graph separators, which need not
+be optimal for fill or concurrency.
+
+On one shared Windows machine with gfortran 16.1 Release, one OpenBLAS thread,
+`OMP_DYNAMIC=FALSE`, `OMP_THREAD_LIMIT=4`, and `OMP_MAX_ACTIVE_LEVELS=1`,
+the 20-grid Cholesky example gave:
+
+| Ordering | OpenMP threads | Factor (s) | Factor nnz | True relative residual |
+| --- | ---: | ---: | ---: | ---: |
+| RCM | 1 | 1.66 | 4,842,560 | `5.61e-16` |
+| ND | 1 | 0.93-0.96 | 2,516,859 | `5.66e-16` |
+| ND | 2 | 0.91-1.00 | 2,516,859 | `5.66e-16` |
+| ND | 4 | 0.98-1.04 | 2,516,859 | `5.66e-16` |
+
+These are one RCM run and two ND runs; they demonstrate reduced fill from
+ordering, not multithread scaling. The ND numerical factorization chose the
+serial fallback because too little work was in wide levels. Separate
+50-millisecond process-memory samples for one-thread runs saw peak working
+sets of approximately 76 MB for RCM and 48 MB for ND. These are whole-process
+working-set observations, may miss a late peak, and are not factor-storage
+estimates.
+
+For comparison, a separate synthetic matrix of 256 independent dense
+100-by-100 SPD blocks (`2I + ones`) produced three factorization times of
+0.135-0.151 s with one thread and 0.099-0.107 s with four threads. This
+favorable wide-level example is not representative of a connected 3D
+problem. All results depend on the machine and other workloads.
+
+## Existing sparse GMRES benchmark
+
 Build an optimized version with `BUILD_LINALG_BENCHMARKS=ON`, for example:
 
 ```powershell

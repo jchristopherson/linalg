@@ -37,12 +37,14 @@ module linalg_sparse
     public :: msr_to_dense
     public :: create_csr_matrix
     public :: matmul
+    public :: csr_matmul_checked
     public :: operator(+)
     public :: operator(-)
     public :: operator(*)
     public :: operator(/)
     public :: assignment(=)
     public :: transpose
+    public :: csr_transpose_checked
     public :: sparse_direct_solve
     public :: sparse_direct_solver
     public :: pgmres_solver
@@ -514,6 +516,33 @@ pure function csr_mtx_mtx_mult(a, b) result(rst)
 end function
 
 ! ------------------------------------------------------------------------------
+pure subroutine csr_matmul_checked(a, b, product, flag)
+    !! Multiply valid CSR matrices directly into PRODUCT. Storage validity is
+    !! a caller requirement, and PRODUCT must not alias either input. On
+    !! failure PRODUCT is uninitialized.
+    class(csr_matrix), intent(in) :: a
+        !! Left operand.
+    class(csr_matrix), intent(in) :: b
+        !! Right operand, with as many rows as A has columns.
+    type(csr_matrix), intent(out) :: product
+        !! Product owning its CSR arrays on success.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR, LA_MATRIX_DIMENSION_ERROR, or
+        !! LA_OUT_OF_MEMORY_ERROR for allocation or CSR pointer capacity.
+    integer :: m, n, k
+
+    m = size(a, 1)
+    k = size(a, 2)
+    n = size(b, 2)
+    flag = LA_MATRIX_DIMENSION_ERROR
+    if (size(b, 1) /= k) return
+    call csr_product_arrays(m, k, n, a%values, a%column_indices, &
+        a%row_indices, b%values, b%column_indices, b%row_indices, &
+        product%values, product%column_indices, product%row_indices, flag)
+    if (flag == LA_NO_ERROR) product%n = n
+end subroutine
+
+! ------------------------------------------------------------------------------
 pure function csr_mtx_vec_mult(a, b) result(rst)
     !! Multiplies a CSR matrix by a vector.
     class(csr_matrix), intent(in) :: a
@@ -696,18 +725,32 @@ pure function csr_transpose(a) result(rst)
         !! The transposed CSR matrix.
 
     ! Local Variables
-    integer :: m, n, nnz
+    integer :: flag
 
-    ! Initialization
+    call csr_transpose_checked(a, rst, flag)
+    if (flag /= LA_NO_ERROR) error stop 'CSR transpose allocation failed'
+end function
+
+! ------------------------------------------------------------------------------
+pure subroutine csr_transpose_checked(a, transposed, flag)
+    !! Transpose valid CSR storage directly into TRANSPOSED. Storage validity
+    !! is a caller requirement, and TRANSPOSED must not alias A. On failure
+    !! TRANSPOSED is uninitialized.
+    class(csr_matrix), intent(in) :: a
+        !! Matrix to transpose.
+    type(csr_matrix), intent(out) :: transposed
+        !! Transpose owning its CSR arrays on success.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR.
+    integer :: m, n
+
     m = size(a, 1)
     n = size(a, 2)
-    nnz = nonzero_count(a)
-    rst = create_empty_csr_matrix(n, m, nnz)
-
-    ! Process
     call csr_transpose_arrays(m, n, a%values, a%column_indices, &
-        a%row_indices, rst%values, rst%column_indices, rst%row_indices)
-end function
+        a%row_indices, transposed%values, transposed%column_indices, &
+        transposed%row_indices, flag)
+    if (flag == LA_NO_ERROR) transposed%n = m
+end subroutine
 
 ! ------------------------------------------------------------------------------
 pure function csr_extract_diagonal(a) result(diag)

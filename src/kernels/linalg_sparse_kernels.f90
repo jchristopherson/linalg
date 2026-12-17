@@ -5,6 +5,7 @@ module linalg_sparse_kernels
     use iso_fortran_env, only : real64, int64
     use omp_lib, only : omp_get_max_threads, omp_get_num_threads, omp_get_thread_limit, &
         omp_get_active_level, omp_get_max_active_levels
+    use linalg_errors, only : LA_NO_ERROR, LA_OUT_OF_MEMORY_ERROR
     implicit none
     private
     public :: csr_find_entry
@@ -13,6 +14,7 @@ module linalg_sparse_kernels
     public :: csr_transpose_arrays
     public :: csr_diagonal_arrays
     public :: csr_product_arrays
+    public :: csr_row_pointer_fits
     public :: csr_sum_arrays
     public :: csr_to_msr_arrays
     public :: msr_to_csr_arrays
@@ -75,9 +77,10 @@ module linalg_sparse_kernels
 contains
 
 ! ------------------------------------------------------------------------------
-pure subroutine csr_transpose_arrays(m, n, av, ac, ai, tv, tc, ti)
+pure subroutine csr_transpose_arrays(m, n, av, ac, ai, tv, tc, ti, flag)
     !! Computes the CSR storage of the transpose of an M-by-N CSR matrix using
     !! a counting pass. Columns of the transpose appear in ascending order.
+    !! If FLAG is absent, allocation failure terminates with ERROR STOP.
     integer, intent(in) :: m
         !! Number of rows of the input matrix.
     integer, intent(in) :: n
@@ -94,13 +97,25 @@ pure subroutine csr_transpose_arrays(m, n, av, ac, ai, tv, tc, ti)
         !! Transposed column indices (rows of the input).
     integer, allocatable, intent(out) :: ti(:)
         !! Transposed row pointers (N+1 entries).
+    integer, optional, intent(out) :: flag
+        !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR. On failure all output
+        !! arrays are unallocated.
 
-    integer :: i, j, p, nnz
+    integer :: i, j, p, nnz, stat
     integer, allocatable :: next(:)
 
     nnz = ai(m+1) - 1
-    allocate(tv(nnz), source = 0.0d0)
-    allocate(tc(nnz), ti(n+1), next(n), source = 0)
+    if (present(flag)) flag = LA_OUT_OF_MEMORY_ERROR
+    if (n == huge(n)) then
+        call csr_allocation_failure(tv, tc, ti, flag)
+        return
+    end if
+    allocate(tv(nnz), tc(nnz), ti(n+1), next(n), stat=stat)
+    if (stat /= 0) then
+        call csr_allocation_failure(tv, tc, ti, flag)
+        return
+    end if
+    ti = 0
     do p = 1, nnz
         ti(ac(p) + 1) = ti(ac(p) + 1) + 1
     end do
@@ -117,6 +132,7 @@ pure subroutine csr_transpose_arrays(m, n, av, ac, ai, tv, tc, ti)
             next(j) = next(j) + 1
         end do
     end do
+    if (present(flag)) flag = LA_NO_ERROR
 end subroutine
 
 ! ------------------------------------------------------------------------------
@@ -150,9 +166,12 @@ pure subroutine csr_diagonal_arrays(m, n, av, ac, ai, diag)
 end subroutine
 
 ! ------------------------------------------------------------------------------
-pure subroutine csr_product_arrays(m, k, n, av, ac, ai, bv, bc, bi, cv, cc, ci)
+pure subroutine csr_product_arrays(m, k, n, av, ac, ai, bv, bc, bi, &
+    cv, cc, ci, flag)
     !! Computes C = A*B for CSR matrices A (M-by-K) and B (K-by-N) using
-    !! Gustavson's row-merge algorithm. A symbolic pass sizes C exactly.
+    !! Gustavson's row-merge algorithm. A symbolic pass counts distinct
+    !! columns exactly and checks the capacity of default-integer CSR pointers.
+    !! If FLAG is absent, capacity or allocation failure causes ERROR STOP.
     integer, intent(in) :: m
         !! Rows of A.
     integer, intent(in) :: k
@@ -177,11 +196,24 @@ pure subroutine csr_product_arrays(m, k, n, av, ac, ai, bv, bc, bi, cv, cc, ci)
         !! Column indices of C.
     integer, allocatable, intent(out) :: ci(:)
         !! Row pointers of C (M+1 entries).
+    integer, optional, intent(out) :: flag
+        !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR. On failure all output
+        !! arrays are unallocated.
 
-    integer :: i, p, q, idx, j, row_count, total
+    integer :: i, p, q, idx, j, row_count, total, stat
     integer, allocatable :: marker(:), slot(:)
 
-    allocate(ci(m+1), marker(n), slot(n), source = 0)
+    if (present(flag)) flag = LA_OUT_OF_MEMORY_ERROR
+    if (m == huge(m)) then
+        call csr_allocation_failure(cv, cc, ci, flag)
+        return
+    end if
+    allocate(ci(m+1), marker(n), stat=stat)
+    if (stat /= 0) then
+        call csr_allocation_failure(cv, cc, ci, flag)
+        return
+    end if
+    marker = 0
 
     ! Symbolic pass: count the structural nonzeros in each row of C
     ci(1) = 1
@@ -196,13 +228,20 @@ pure subroutine csr_product_arrays(m, k, n, av, ac, ai, bv, bc, bi, cv, cc, ci)
                 end if
             end do
         end do
+        if (.not.csr_row_pointer_fits(ci(i), row_count)) then
+            call csr_allocation_failure(cv, cc, ci, flag)
+            return
+        end if
         ci(i+1) = ci(i) + row_count
     end do
 
     ! Numeric pass: accumulate values into the reserved positions
     total = ci(m+1) - 1
-    allocate(cv(total), source = 0.0d0)
-    allocate(cc(total), source = 0)
+    allocate(cv(total), cc(total), slot(n), stat=stat)
+    if (stat /= 0) then
+        call csr_allocation_failure(cv, cc, ci, flag)
+        return
+    end if
     marker = 0
     do i = 1, m
         idx = ci(i)
@@ -221,7 +260,41 @@ pure subroutine csr_product_arrays(m, k, n, av, ac, ai, bv, bc, bi, cv, cc, ci)
             end do
         end do
     end do
+    if (present(flag)) flag = LA_NO_ERROR
 end subroutine
+
+! ------------------------------------------------------------------------------
+pure subroutine csr_allocation_failure(values, columns, rows, flag)
+    !! Release partial CSR output and report an allocation or capacity failure.
+    real(real64), allocatable, intent(inout), dimension(:) :: values
+        !! Partially allocated values.
+    integer, allocatable, intent(inout), dimension(:) :: columns
+        !! Partially allocated column indices.
+    integer, allocatable, intent(inout), dimension(:) :: rows
+        !! Partially allocated row pointers.
+    integer, optional, intent(out) :: flag
+        !! LA_OUT_OF_MEMORY_ERROR, or ERROR STOP if absent.
+    if (allocated(values)) deallocate(values)
+    if (allocated(columns)) deallocate(columns)
+    if (allocated(rows)) deallocate(rows)
+    if (present(flag)) then
+        flag = LA_OUT_OF_MEMORY_ERROR
+    else
+        error stop 'CSR allocation or index capacity failure'
+    end if
+end subroutine
+
+! ------------------------------------------------------------------------------
+pure logical function csr_row_pointer_fits(pointer, count) result(fits)
+    !! Check whether a positive CSR row pointer can advance by COUNT without
+    !! exceeding the default-integer pointer capacity.
+    integer, intent(in) :: pointer
+        !! Current positive row pointer.
+    integer, intent(in) :: count
+        !! Nonnegative number of entries in the row.
+
+    fits = int(count,int64) <= int(huge(pointer),int64) - int(pointer,int64)
+end function
 
 ! ------------------------------------------------------------------------------
 pure subroutine csr_sum_arrays(m, n, av, ac, ai, bv, bc, bi, s, cv, cc, ci)

@@ -65,7 +65,7 @@ The direct factorization and AMG hierarchy can require substantially more
 memory than the input matrix. Their scalability, the relative method timings,
 and any benefit from additional threads must be measured for each workload.
 
-### Example results
+### Original example results
 
 The following are single runs on Windows with an Intel i7-4790K (four physical
 cores, eight logical threads), 16 GiB RAM, GNU Fortran 15.2.0 with `-O3`, and
@@ -93,12 +93,37 @@ solver completed setup at either size or any thread count: AMG returned status
 symbolic analysis under the cap. Status 105 includes allocation and
 index-capacity failures, so it does not by itself identify the cause. The
 AMG job peaks were about 2,135 and 2,476 MiB, respectively; a peak below the
-cap does not rule out a rejected larger allocation. No end-to-end speed
-comparison with those methods is possible from these runs.
+cap does not rule out a rejected larger allocation. A subsequent one-thread
+trace identified conservative sparse-product index-capacity checks as the
+AMG failure sites in these original runs. No end-to-end speed comparison with
+those methods is possible from these runs.
 
 An earlier preliminary Cholesky trial used sampling alone and briefly reached
 about 8,846 MiB committed before it was stopped. It is excluded from the table;
 the reported sweep used the operating-system-enforced limit.
+
+### AMG setup memory comparison
+
+The following single-thread runs compare the original hierarchy setup with
+checked exact sparse-product counts and shorter-lived setup intermediates.
+They use the same machine, compiler, workload, and process limits described
+above. Peak commit includes the whole process, not just AMG setup. Other
+activity on the shared machine was not controlled.
+
+| DOFs | Original peak (MiB) | Updated peak (MiB) | Original setup (s) | Updated setup (s) |
+|---:|---:|---:|---:|---:|
+| 24,000 | 169.7 | 137.6 | 1.861 | 1.727 |
+| 98,304 | 798.3 | 679.1 | 12.642 | 11.911 |
+
+Both versions converged in 21 and 25 matrix applications, respectively,
+with true relative residuals `9.19e-9` and `6.83e-9`. These are single-run
+observations, not general performance guarantees.
+
+At 526,848 and 985,527 DOFs the updated setup progressed beyond the previous
+conservative checks but still returned status 105 under the 4096 MiB process
+limit, with peak commits of 4,052.9 and 3,986.1 MiB. Status 105 does not
+distinguish a failed allocation from an actual CSR index-capacity limit; the
+peak alone does not establish which occurred. Neither case reached a solve.
 
 ## 3D finite-element AMG benchmark
 

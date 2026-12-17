@@ -340,14 +340,26 @@ successful coarse Cholesky factorization do not prove them. Neither AMG setup
 supports singular systems, adaptive cycles, or GPU execution. Setup returns
 a nonzero status on invalid
 storage, failure to coarsen, a nonpositive diagonal or coarse Cholesky failure,
-or a 32-bit sparse product capacity check. The product capacity check is
-conservative and can reject a product that might fit. The hierarchy owns its
-data; rebuild it when coefficients change unless the application validates
+or a checked allocation or default-integer CSR index-capacity limit. Sparse
+products count their structural output entries exactly before allocation;
+explicit zeros still occupy CSR storage. The hierarchy owns its data; rebuild
+it when coefficients change unless the application validates
 that reuse remains effective. `level_count()` and `operator_nonzeros()`
 report the number of levels and the sum of stored level-matrix entries
 (excluding interpolation matrices and workspace). `storage_bytes()` estimates
 the persistent hierarchy array payload, including interpolation, but excludes
 allocation metadata, setup temporaries, and per-application workspace.
+Setup releases intermediate coarse products after each level and forms
+elasticity interpolation in place. Peak setup memory can nevertheless be
+substantially larger than the persistent hierarchy.
+
+The `csr_matmul_checked` and `csr_transpose_checked` subroutines in
+`linalg_sparse` write into an owned output and return `LA_NO_ERROR` or an
+allocation/index-capacity error; multiplication also checks dimensions. Their
+input CSR storage must already be valid, and outputs are uninitialized on
+failure. Outputs must not alias the inputs. The ordinary `matmul` and
+`transpose` forms terminate on a checked
+allocation or index-capacity failure.
 
 AMG sparse products choose at most one thread per 50,000 stored entries, up
 to the OpenMP runtime limits, and do not create nested teams when called inside

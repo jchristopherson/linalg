@@ -16,7 +16,7 @@ module linalg_errors
     integer, parameter :: LA_MATRIX_FORMAT_ERROR = 104
         !! An error flag denoting an issue with the matrix format.
     integer, parameter :: LA_OUT_OF_MEMORY_ERROR = 105
-        !! An error flag denoting that there is insufficient memory available.
+        !! Allocation failed or a supported array/index capacity was exceeded.
     integer, parameter :: LA_CONVERGENCE_ERROR = 106
         !! An error flag denoting a convergence failure.
     integer, parameter :: LA_INVALID_OPERATION_ERROR = 107

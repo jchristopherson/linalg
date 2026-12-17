@@ -10,8 +10,8 @@ module linalg_amg
         omp_get_thread_limit
     use lapack, only : dpotrf, dpotrs
     use linalg_linear_operators, only : linear_operator
-    use linalg_sparse, only : csr_matrix, size, matmul, transpose, &
-        operator(-), create_empty_csr_matrix, validate_csr_storage
+    use linalg_sparse, only : csr_matrix, size, create_empty_csr_matrix, &
+        validate_csr_storage, csr_matmul_checked, csr_transpose_checked
     use linalg_errors, only : LA_NO_ERROR, LA_MATRIX_NOT_SQUARE_ERROR, &
         LA_CONVERGENCE_ERROR, LA_OUT_OF_MEMORY_ERROR, &
         LA_POSITIVE_DEFINITE_ERROR, LA_INVALID_OPERATION_ERROR, &
@@ -73,7 +73,8 @@ subroutine amg_setup(a, preconditioner, flag)
     integer, intent(out) :: flag
         !! LA_NO_ERROR on success; otherwise a CSR validation status,
         !! LA_MATRIX_NOT_SQUARE_ERROR, LA_CONVERGENCE_ERROR if coarsening
-        !! stalls, LA_OUT_OF_MEMORY_ERROR for an index-capacity bound, or
+        !! stalls, LA_OUT_OF_MEMORY_ERROR for checked allocations or CSR
+        !! index capacity, or
         !! LA_POSITIVE_DEFINITE_ERROR / LA_INVALID_OPERATION_ERROR for
         !! invalid diagonal or coarse numerical data.
     call build_hierarchy(a, preconditioner, flag)
@@ -155,6 +156,7 @@ subroutine elasticity_amg_setup(a, preconditioner, flag, nodes, coordinates, &
         end if
         groups(i) = ids(slot)
     end do
+    deallocate(keys, ids)
     flag = LA_INVALID_INPUT_ERROR
     if (present(coordinates)) then
         if (.not.present(components)) return
@@ -235,6 +237,8 @@ subroutine elasticity_amg_setup(a, preconditioner, flag, nodes, coordinates, &
         if (scale > 0.0d0) modes(:,j) = modes(:,j)/scale
     end do
     if (.not.any(modes /= 0.0d0)) return
+    if (allocated(seen)) deallocate(seen)
+    if (allocated(xyz)) deallocate(xyz)
     call build_hierarchy(a, preconditioner, flag, modes, groups)
 end subroutine
 
@@ -248,12 +252,12 @@ subroutine build_hierarchy(a, preconditioner, flag, candidates, nodes)
         !! Hierarchy on success; otherwise uninitialized.
     integer, intent(out) :: flag
         !! LA_NO_ERROR on success; otherwise an error status.
-    real(real64), optional, intent(in), dimension(:,:) :: candidates
-        !! Fine-level near-nullspace modes for nodal aggregation.
-    integer, optional, intent(in), dimension(:) :: nodes
-        !! Compact node mapping, present whenever CANDIDATES is present.
+    real(real64), allocatable, optional, intent(inout), dimension(:,:) :: &
+        candidates
+        !! Scratch near-nullspace modes, consumed for nodal aggregation.
+    integer, allocatable, optional, intent(inout), dimension(:) :: nodes
+        !! Scratch compact node mapping, consumed with CANDIDATES.
     type(amg_level), allocatable, dimension(:) :: levels
-    type(csr_matrix) :: ap
     real(real64), allocatable, dimension(:,:) :: modes, next_modes
     integer, allocatable, dimension(:) :: groups, next_groups
     integer :: n, i, j, p, level, nc, info, stat
@@ -273,13 +277,8 @@ subroutine build_hierarchy(a, preconditioner, flag, candidates, nodes)
     end if
     levels(1)%a = a
     if (present(candidates)) then
-        allocate(modes(n,size(candidates,2)), groups(n), stat=stat)
-        if (stat /= 0) then
-            flag = LA_OUT_OF_MEMORY_ERROR
-            return
-        end if
-        modes = candidates
-        groups = nodes
+        call move_alloc(candidates, modes)
+        call move_alloc(nodes, groups)
     end if
     diagonal_coarse = .false.
     do level = 1, max_levels
@@ -321,17 +320,17 @@ subroutine build_hierarchy(a, preconditioner, flag, candidates, nodes)
         end if
         ! Galerkin coarse operators use the same fixed interpolation on both
         ! sides, preserving symmetry for an SPD input in exact arithmetic.
-        levels(level)%pt = transpose(levels(level)%p)
-        if (.not.product_fits(levels(level)%a, levels(level)%p)) then
-            flag = LA_OUT_OF_MEMORY_ERROR
-            return
-        end if
-        ap = matmul(levels(level)%a, levels(level)%p)
-        if (.not.product_fits(levels(level)%pt, ap)) then
-            flag = LA_OUT_OF_MEMORY_ERROR
-            return
-        end if
-        levels(level+1)%a = matmul(levels(level)%pt, ap)
+        block
+            type(csr_matrix) :: ap
+            call csr_matmul_checked(levels(level)%a, levels(level)%p, ap, flag)
+            if (flag /= LA_NO_ERROR) return
+            call csr_transpose_checked(levels(level)%p, &
+                levels(level)%pt, flag)
+            if (flag /= LA_NO_ERROR) return
+            call csr_matmul_checked(levels(level)%pt, ap, &
+                levels(level+1)%a, flag)
+            if (flag /= LA_NO_ERROR) return
+        end block
     end do
 
     n = size(levels(level)%a, 1)
@@ -516,7 +515,8 @@ end subroutine
 subroutine build_elastic_interpolation(level, modes, nodes, coarse_modes, &
     coarse_nodes, nc, flag)
     !! Aggregate connected nodes, form local mode bases, and smooth them.
-    !! Returns a nonzero FLAG if coarsening or index-capacity checks fail.
+    !! Returns a nonzero FLAG on coarsening, allocation, index-capacity, or
+    !! interpolation-invariant failure.
     type(amg_level), intent(inout) :: level
         !! Matrix and Jacobi scaling; receives the interpolation matrix.
     real(real64), intent(in), dimension(:,:) :: modes
@@ -530,15 +530,16 @@ subroutine build_elastic_interpolation(level, modes, nodes, coarse_modes, &
     integer, intent(out) :: nc
         !! Number of coarse unknowns.
     integer, intent(out) :: flag
-        !! LA_NO_ERROR, LA_CONVERGENCE_ERROR, or LA_OUT_OF_MEMORY_ERROR.
+        !! LA_NO_ERROR, LA_CONVERGENCE_ERROR, LA_OUT_OF_MEMORY_ERROR, or
+        !! LA_INVALID_OPERATION_ERROR if the product pattern is inconsistent.
     integer :: n, nm, nn, na, i, j, k, p, row, other, group_size, &
         row_count, m, r, pass, pos, total, stat
     integer, allocatable, dimension(:) :: head, next, aggregate, ahead, &
-        anext, rows, ranks, offsets
+        anext, rows, ranks, offsets, slot
     real(real64), allocatable, dimension(:,:) :: q
     real(real64), allocatable, dimension(:) :: work
     real(real64) :: original_norm, residual_norm, projection
-    type(csr_matrix) :: tentative, product
+    type(csr_matrix) :: tentative
 
     n = size(nodes)
     nm = size(modes,2)
@@ -636,6 +637,7 @@ subroutine build_elastic_interpolation(level, modes, nodes, coarse_modes, &
             row = anext(row)
         end do
     end do
+    deallocate(head, next, ahead, anext, rows, work)
     ! Omit exact zeros in the local bases to limit symbolic fill.
     total = 0
     do row = 1, n
@@ -657,44 +659,34 @@ subroutine build_elastic_interpolation(level, modes, nodes, coarse_modes, &
         end do
     end do
     tentative%row_indices(n+1) = pos
+    deallocate(aggregate, ranks, offsets, q)
     ! P = (I - omega*D**(-1)*A)*T.
-    if (.not.product_fits(level%a, tentative)) return
-    product = matmul(level%a, tentative)
-    if (int(size(tentative%values),int64) + &
-        int(size(product%values),int64) + 1_int64 > int(huge(n),int64)) return
+    call csr_matmul_checked(level%a, tentative, level%p, flag)
+    if (flag /= LA_NO_ERROR) return
+    allocate(slot(nc), source=0, stat=stat)
+    if (stat /= 0) then
+        flag = LA_OUT_OF_MEMORY_ERROR
+        return
+    end if
     do row = 1, n
-        product%values( &
-            product%row_indices(row):product%row_indices(row+1)-1) = &
-            level%omega*level%inverse_diagonal(row) * &
-            product%values( &
-                product%row_indices(row):product%row_indices(row+1)-1)
+        do p = level%p%row_indices(row), level%p%row_indices(row+1)-1
+            slot(level%p%column_indices(p)) = p
+            level%p%values(p) = -level%omega*level%inverse_diagonal(row) * &
+                level%p%values(p)
+        end do
+        ! The positive diagonal guarantees that A*T contains every T entry.
+        do p = tentative%row_indices(row), tentative%row_indices(row+1)-1
+            pos = slot(tentative%column_indices(p))
+            if (pos < level%p%row_indices(row) .or. &
+                pos >= level%p%row_indices(row+1)) then
+                flag = LA_INVALID_OPERATION_ERROR
+                return
+            end if
+            level%p%values(pos) = level%p%values(pos) + tentative%values(p)
+        end do
     end do
-    level%p = tentative - product
     flag = LA_NO_ERROR
 end subroutine
-
-! ------------------------------------------------------------------------------
-logical function product_fits(a, b) result(fits)
-    !! Conservative upper bound protects the existing 32-bit CSR product.
-    type(csr_matrix), intent(in) :: a
-        !! Left operand.
-    type(csr_matrix), intent(in) :: b
-        !! Right operand.
-    integer :: i, p, j
-    integer(int64) :: total, row
-    total = 1
-    fits = .false.
-    do i = 1, size(a, 1)
-        row = 0
-        do p = a%row_indices(i), a%row_indices(i+1)-1
-            j = a%column_indices(p)
-            row = row + int(b%row_indices(j+1)-b%row_indices(j),int64)
-        end do
-        total = total + min(row, int(size(b,2),int64))
-        if (total > int(huge(i),int64)) return
-    end do
-    fits = .true.
-end function
 
 ! ------------------------------------------------------------------------------
 pure function amg_size(this, dim) result(n)

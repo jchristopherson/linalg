@@ -4,7 +4,10 @@ program test_amg
     !! Test coarse solves, invalid matrices, multilevel GMRES, and concurrency.
     use iso_fortran_env, only : real64
     use omp_lib, only : omp_get_max_threads, omp_set_num_threads
-    use linalg_sparse, only : csr_matrix, create_empty_csr_matrix, dense_to_csr
+    use linalg_sparse, only : csr_matrix, create_empty_csr_matrix, &
+        dense_to_csr, csr_to_dense, csr_matmul_checked, &
+        csr_transpose_checked
+    use linalg_sparse_kernels, only : csr_row_pointer_fits
     use linalg_iterative_solvers, only : csr_operator, gmres_solve, &
         iterative_solver_info
     use linalg_amg, only : amg_preconditioner, amg_setup, elasticity_amg_setup
@@ -20,6 +23,7 @@ program test_amg
     real(real64), allocatable, dimension(:) :: b, x, exact, result
 
     call omp_set_num_threads(min(4, omp_get_max_threads()))
+    call test_checked_products()
     a = create_empty_csr_matrix(2, 2, 4)
     a%row_indices = [1,3,5]
     a%column_indices = [1,2,1,2]
@@ -155,6 +159,48 @@ program test_amg
         pre%level_count(), info%matvecs, omp_get_max_threads()
 
 contains
+    ! --------------------------------------------------------------------------
+    subroutine test_checked_products()
+        !! Check exact structural counting, pointer bounds, and CSR ownership.
+        type(csr_matrix) :: left, right, product, transposed, mismatch
+        real(real64) :: expected(3,3)
+        integer :: status, limit
+
+        left = create_empty_csr_matrix(3, 3, 5)
+        left%row_indices = [1,4,4,6]
+        left%column_indices = [3,1,2,2,1]
+        left%values = [1.0d0,2.0d0,-1.0d0,0.0d0,1.0d0]
+        right = create_empty_csr_matrix(3, 3, 6)
+        right%row_indices = [1,3,5,7]
+        right%column_indices = [2,1,1,3,1,2]
+        right%values = [2.0d0,1.0d0,1.0d0,-1.0d0,-1.0d0,1.0d0]
+        expected = reshape([0.0d0,0.0d0,1.0d0, &
+            5.0d0,0.0d0,2.0d0,1.0d0,0.0d0,0.0d0], [3,3])
+        call csr_matmul_checked(left, right, product, status)
+        if (status /= LA_NO_ERROR) error stop 'Checked CSR product failed'
+        if (size(product%values) /= 6 .or. &
+            any(product%row_indices /= [1,4,4,7])) &
+            error stop 'CSR product symbolic count is incorrect'
+        if (any(csr_to_dense(product) /= expected)) &
+            error stop 'Checked CSR product values are incorrect'
+        call csr_transpose_checked(product, transposed, status)
+        if (status /= LA_NO_ERROR) error stop 'Checked CSR transpose failed'
+        if (any(csr_to_dense(transposed) /= transpose(expected))) &
+            error stop 'Checked CSR transpose values are incorrect'
+        product%values = 0.0d0
+        if (any(csr_to_dense(transposed) /= transpose(expected))) &
+            error stop 'Checked CSR transpose does not own its storage'
+        mismatch = create_empty_csr_matrix(2, 3, 0)
+        call csr_matmul_checked(left, mismatch, product, status)
+        if (status /= LA_MATRIX_DIMENSION_ERROR .or. &
+            allocated(product%values)) &
+            error stop 'Checked CSR product accepted incompatible dimensions'
+        limit = huge(limit)
+        if (.not.csr_row_pointer_fits(limit-1, 1) .or. &
+            csr_row_pointer_fits(limit-1, 2)) &
+            error stop 'CSR pointer capacity check is incorrect'
+    end subroutine
+
     ! --------------------------------------------------------------------------
     subroutine test_elasticity(dim, width, retain_constraints)
         !! Check both elasticity setup forms on a constrained spring lattice.

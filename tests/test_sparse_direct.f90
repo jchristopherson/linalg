@@ -4,9 +4,10 @@ program test_sparse_direct
     !! Test reusable pivoted LU and symbolic/numeric sparse Cholesky.
     use iso_fortran_env, only : real64, int64
     use ieee_arithmetic, only : ieee_is_nan, ieee_value, ieee_quiet_nan
-    use omp_lib, only : omp_set_num_threads, omp_get_max_threads
+    use omp_lib, only : omp_set_num_threads, omp_get_max_threads, &
+        omp_get_thread_limit
     use linalg_sparse, only : csr_matrix, dense_to_csr, sparse_direct_solver, &
-        sparse_direct_solve, create_empty_csr_matrix
+        sparse_direct_diagnostics, sparse_direct_solve, create_empty_csr_matrix
     use linalg_errors, only : LA_NO_ERROR, LA_NOT_INITIALIZED_ERROR, &
         LA_MATRIX_FORMAT_ERROR, LA_POSITIVE_DEFINITE_ERROR, &
         LA_SINGULAR_MATRIX_ERROR, LA_INVALID_INPUT_ERROR, &
@@ -16,6 +17,7 @@ program test_sparse_direct
     type(csr_matrix) :: a, altered
     type(sparse_direct_solver) :: solver
     type(sparse_direct_solver) :: nested_solver
+    type(sparse_direct_diagnostics) :: diagnostics
     real(real64) :: lower(n,n), dense(n,n), exact(n), rhs(n), x(n)
     real(real64) :: pivoted(4,4), px(4), pb(4), py(4)
     real(real64), allocatable, dimension(:) :: concurrent, one_shot, star_rhs, &
@@ -23,12 +25,13 @@ program test_sparse_direct
     real(real64), allocatable, dimension(:,:) :: star
     integer :: i, p, flag, choice, errors, large_n, left, right, tmp, j, block
     integer :: max_threads, bad_row
+    integer :: custom_order(n)
     integer, parameter :: block_size = 50, block_count = 128
     integer(int64) :: natural_nnz
     real(real64) :: tmp_value, saved_diagonal, wi, wj
     character(len=7) :: ordering
 
-    max_threads = min(4,omp_get_max_threads())
+    max_threads = min(4,omp_get_max_threads(),omp_get_thread_limit())
     call omp_set_num_threads(max_threads)
     lower = 0.0d0
     do i = 1, n
@@ -71,6 +74,11 @@ program test_sparse_direct
             error stop 'SPD factorization failed'
         if (solver%factor_nonzeros() < n) &
             error stop 'Invalid Cholesky factor storage'
+        diagnostics = solver%get_diagnostics()
+        if (.not.diagnostics%fill_available .or. &
+            .not.diagnostics%storage_estimate_available .or. &
+            diagnostics%factor_entries /= solver%factor_nonzeros()) &
+            error stop 'Symbolic Cholesky count mismatch'
         call solver%solve(rhs, x, flag)
         if (flag /= LA_NO_ERROR) error stop 'SPD solve failed'
         if (maxval(abs(x-exact)) > 1.0d-11) &
@@ -96,6 +104,42 @@ program test_sparse_direct
         !$omp end parallel
         if (errors /= 0) error stop 'Concurrent SPD solves failed'
     end do
+
+    custom_order = [(n+1-i, i=1,n)]
+    call solver%analyze(a, flag, permutation=custom_order, &
+        matrix_type='positive_definite')
+    if (flag /= LA_NO_ERROR) error stop 'Custom ordering analysis failed'
+    call solver%factor(a, flag)
+    if (flag /= LA_NO_ERROR) error stop 'Custom ordering factorization failed'
+    call solver%solve(rhs, x, flag)
+    if (flag /= LA_NO_ERROR .or. maxval(abs(x-exact)) > 1.0d-11) &
+        error stop 'Custom ordering solution is inaccurate'
+    custom_order(1) = custom_order(2)
+    call solver%analyze(a, flag, permutation=custom_order, &
+        matrix_type='positive_definite')
+    if (flag /= LA_INVALID_INPUT_ERROR) &
+        error stop 'Duplicate custom permutation accepted'
+    custom_order = [(n+1-i, i=1,n)]
+    custom_order(1) = n+1
+    call solver%analyze(a, flag, permutation=custom_order, &
+        matrix_type='positive_definite')
+    if (flag /= LA_INVALID_INPUT_ERROR) &
+        error stop 'Out-of-range custom permutation accepted'
+    call solver%analyze(a, flag, permutation=custom_order(:n-1), &
+        matrix_type='positive_definite')
+    if (flag /= LA_INVALID_INPUT_ERROR) &
+        error stop 'Wrong-size custom permutation accepted'
+    custom_order(1) = n
+    call solver%analyze(a, flag, ordering='nd', permutation=custom_order, &
+        matrix_type='positive_definite')
+    if (flag /= LA_INVALID_INPUT_ERROR) &
+        error stop 'Conflicting ordering options accepted'
+    diagnostics = solver%get_diagnostics()
+    if (diagnostics%fill_available) &
+        error stop 'Failed analysis retained stale fill diagnostics'
+    call solver%analyze(a, flag, ordering='nd', &
+        matrix_type='positive_definite')
+    if (flag /= LA_NO_ERROR) error stop 'Analysis recovery failed'
 
     altered = a
     altered%column_indices(1) = n
@@ -225,6 +269,14 @@ program test_sparse_direct
     call solver%solve(large_rhs, large_x, flag)
     if (flag /= LA_NO_ERROR .or. maxval(abs(large_x-1.0d0)) > 1.0d-11) &
         error stop 'Parallel block solution is inaccurate'
+    call solver%factor(altered, flag, compact_workspace=.true.)
+    if (flag /= LA_NO_ERROR) error stop 'Compact block factorization failed'
+    diagnostics = solver%get_diagnostics()
+    if (max_threads > 1 .and. .not.diagnostics%parallel_factor) &
+        error stop 'Compact block test did not use parallel factorization'
+    call solver%solve(large_rhs, large_x, flag)
+    if (flag /= LA_NO_ERROR .or. maxval(abs(large_x-1.0d0)) > 1.0d-11) &
+        error stop 'Compact block solution is inaccurate'
     do choice = 1, 2
         bad_row = block_size/2
         if (choice == 2) bad_row = 3*block_size/4
@@ -233,7 +285,7 @@ program test_sparse_direct
         end do
         saved_diagonal = altered%values(p)
         altered%values(p) = 0.0d0
-        call solver%factor(altered, flag)
+        call solver%factor(altered, flag, compact_workspace=choice == 2)
         if (flag /= LA_POSITIVE_DEFINITE_ERROR .or. solver%is_factored()) &
             error stop 'Parallel factorization accepted an indefinite block'
         altered%values(p) = saved_diagonal

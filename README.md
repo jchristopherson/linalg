@@ -76,6 +76,20 @@ cmake --build build
 ```
 CMake will search for existing installations of BLAS, LAPACK, and ARPACK (via `find_package`).  If any of these are not found on the system, CMake will automatically download and build reference versions of the missing libraries as part of the build, so no additional setup is required to get a working build.
 
+For the optional Intel oneMKL PARDISO solver on 64-bit Windows or Linux,
+activate an Intel Fortran compiler and oneMKL environment, then configure with
+`-DLINALG_ENABLE_MKL_PARDISO=ON`. Set `MKL_DIR` to the directory containing
+`MKLConfig.cmake` if CMake cannot locate it. The option requires oneMKL and
+fails configuration if it is unavailable; it never silently selects the
+native solver. The build uses oneMKL's LP64 BLAS/LAPACK interface and Intel
+OpenMP, and PARDISO's separate 64-bit-index interface. ARPACK must use the
+compatible LP64 ABI. Intel Fortran and Intel-threaded oneMKL are currently
+required to avoid mixing incompatible OpenMP runtimes. The option is off by
+default; FPM builds remain native-only. The optional module lives outside
+`src` so FPM does not compile or link it. oneMKL is subject to Intel's license.
+Keep oneMKL's complete runtime directory on the library search path (including
+`PATH` on Windows), since it loads processor-specific libraries at runtime.
+
 To install the library, run the following from the build directory.
 ```txt
 cmake --install build
@@ -177,6 +191,8 @@ after measuring the target workload; see the benchmark documentation below.
 
 ### Reusable sparse direct solves
 
+#### Native solver
+
 `sparse_direct_solver` provides separate analysis, numerical factorization,
 and solve phases. It supports general pivoted sparse LU and sparse Cholesky
 for symmetric positive-definite matrices:
@@ -202,11 +218,22 @@ within approximately 100 machine epsilons relative to each entry; numerical
 factorization rejects nonpositive pivots. `ordering` is `"natural"` by
 default, `"rcm"` for reverse Cuthill-McKee, or `"nd"` for a recursive
 breadth-first-separator nested-dissection heuristic on the undirected
-structure. Neither heuristic guarantees less fill. LU accepts a
+structure. Alternatively, `permutation` supplies a one-based new-to-original
+permutation and cannot be combined with `ordering`. Neither heuristic
+guarantees less fill. LU accepts a
 `pivot_threshold` in `(0,1]`, default 1; it is not applicable to Cholesky.
 `refinement_steps` is nonnegative and defaults to one. The solver owns its
 data, and `factor_nonzeros()` reports L entries for Cholesky or L plus U
 entries for LU, including stored unit L diagonals.
+
+For Cholesky, `get_diagnostics()` returns symbolic factor entries when
+`fill_available` is true, including after a checked capacity or allocation
+failure. `storage_estimate_available` indicates whether index and value byte
+estimates fit in `int64`. These payloads exclude matrices,
+temporary workspace, and allocator overhead. The `failure` string identifies
+the most recent checked Cholesky allocation or factor-pointer-capacity failure;
+other failure paths may leave it blank. `parallel_factor` reports whether the
+most recent numerical factorization selected the parallel path.
 
 For changed coefficients, call `factor` again with **exactly the same CSR
 row pointers and column order**. Cholesky reuses its symbolic factor pattern;
@@ -231,7 +258,10 @@ work use guarded OpenMP. Cholesky can factor independent elimination-tree
 levels concurrently when a work estimate justifies the extra workspace and
 thread synchronization; otherwise it uses the serial algorithm. Parallel
 levels require additional temporary factor-index arrays and one work vector
-per thread. The ordering and matrix structure determine available parallelism;
+per thread. Passing `compact_workspace=.true.` to `factor` omits one
+factor-sized integer array on the parallel Cholesky path, using binary searches
+instead. It does not affect the serial or LU paths and can increase runtime.
+The ordering and matrix structure determine available parallelism;
 the `"nd"` heuristic does not guarantee speedup. LU factorization and
 triangular solves remain serial. OpenMP runtime settings control the thread
 limit, nested teams are avoided, and separately threaded BLAS or concurrent
@@ -239,6 +269,51 @@ application threads may need their own limits.
 Some internal sparse allocations use the Fortran runtime's default allocation
 failure behavior, so extremely large factorizations may terminate rather than
 return a recoverable status.
+
+#### Optional oneMKL PARDISO solver
+
+When enabled through CMake, `linalg_pardiso` provides a separate
+`pardiso_solver` with analyze, factor, and solve phases:
+
+```fortran
+use linalg_pardiso, only : pardiso_solver
+use linalg_errors, only : LA_NO_ERROR
+type(pardiso_solver) :: direct
+integer :: status
+
+call direct%analyze(coefficients, status, matrix_type="positive_definite")
+if (status /= LA_NO_ERROR) error stop "PARDISO analysis failed"
+call direct%factor(coefficients, status)
+if (status /= LA_NO_ERROR) error stop "PARDISO factorization failed"
+call direct%solve(rhs, solution, status)
+if (status /= LA_NO_ERROR) error stop "PARDISO solve failed"
+call direct%release(status)
+if (status /= LA_NO_ERROR) error stop "PARDISO release failed"
+```
+
+`matrix_type` may be `"general"` (default), `"positive_definite"`, or
+`"symmetric_indefinite"` for shifted systems. Symmetric input must include
+both triangles and every diagonal, with matching values to approximately 100
+machine epsilons. Unsorted rows are accepted and sorted internally. Reuse
+`factor` for new values with exactly the original CSR layout. `solve` requires
+preallocated, nonoverlapping vectors, returns a status, and fills the output
+with NaNs on failure. `backend_status()` returns the latest raw PARDISO code.
+The type implements `checked_linear_solver` and can be passed directly to
+`eigen_symmetric_checked`.
+
+PARDISO objects are **shared handles**, not independent value copies:
+assignment aliases the same state, and release, reanalysis, or finalization
+of any alias invalidates all others. Assignment to a live handle releases its
+previous state; release handles before assigning enclosing objects, since
+Fortran's intrinsic assignment of enclosing objects bypasses defined
+component assignment. Check `is_analyzed()` or `is_factored()` before reuse.
+Do not release or mutate a handle concurrently with another operation.
+PARDISO operations are serialized across handles; PARDISO itself can use
+multiple Intel OpenMP threads. Control these using `MKL_NUM_THREADS` and
+`OMP_NUM_THREADS`; oneMKL's settings can override the OpenMP defaults.
+PARDISO may use pivot perturbation and refinement according to oneMKL's
+defaults; always check the application's residual. The library's CSR input
+indices still use default integers despite PARDISO's 64-bit interface.
 
 ## Matrix-Free Iterative Solves
 `gmres_solve` runs a native restarted GMRES with right preconditioning. It accepts

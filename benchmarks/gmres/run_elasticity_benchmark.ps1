@@ -15,7 +15,8 @@ Directory for the per-case output and results.csv. Existing results are rejected
 Interior nodes per dimension; 44, 56, and 69 yield 255552, 526848, and
 985527 DOFs, respectively.
 .PARAMETER Methods
-Selected methods: amg, amg-indexed, amg-scatter, ilut, and chol.
+Selected methods: amg, amg-indexed, amg-scatter, ilut, chol, chol-geo,
+chol-compact, chol-geo-compact, and pardiso (when enabled).
 .PARAMETER Threads
 OpenMP thread counts to test.
 .PARAMETER MaxSeconds
@@ -29,7 +30,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Executable,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [int[]]$Grids = @(44, 56, 69),
-    [ValidateSet('amg', 'amg-indexed', 'amg-scatter', 'ilut', 'chol')]
+    [ValidateSet('amg', 'amg-indexed', 'amg-scatter', 'ilut', 'chol',
+        'chol-geo', 'chol-compact', 'chol-geo-compact', 'pardiso')]
     [string[]]$Methods = @('amg', 'ilut', 'chol'),
     [int[]]$Threads = @(1, 2, 4, 8),
     [int]$MaxSeconds = 600,
@@ -211,6 +213,7 @@ $env:OMP_DYNAMIC = 'FALSE'
 $env:OMP_PROC_BIND = 'TRUE'
 $env:OPENBLAS_NUM_THREADS = '1'
 $env:MKL_NUM_THREADS = '1'
+$env:MKL_DYNAMIC = 'FALSE'
 $rows = @()
 
 foreach ($grid in $Grids) {
@@ -229,6 +232,11 @@ foreach ($grid in $Grids) {
                 throw "Only $freeMiB MiB is free; refusing to start $stem."
             }
             $env:OMP_NUM_THREADS = [string]$threadCount
+            if ($method -eq 'pardiso') {
+                $env:MKL_NUM_THREADS = [string]$threadCount
+            } else {
+                $env:MKL_NUM_THREADS = '1'
+            }
             Write-Output "Starting $stem; available physical memory $freeMiB MiB"
             $timer = [System.Diagnostics.Stopwatch]::StartNew()
             $run = [ElasticityLimitedProcess]::Start(

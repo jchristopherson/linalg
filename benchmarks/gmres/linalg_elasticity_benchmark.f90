@@ -13,11 +13,15 @@ program linalg_elasticity_benchmark
     use omp_lib, only : omp_get_max_threads, omp_get_num_threads, omp_get_wtime
     use linalg, only : csr_matrix, csr_operator, msr_matrix, &
         ilu_preconditioner, amg_preconditioner, iterative_solver_info, &
-        sparse_direct_solver, create_empty_csr_matrix, matmul, &
+        sparse_direct_solver, sparse_direct_diagnostics, &
+        create_empty_csr_matrix, matmul, &
         elasticity_amg_setup, lu_factor, gmres_solve, size, &
         AMG_RESTRICTION_TRANSPOSE, AMG_RESTRICTION_INDEXED, &
         AMG_RESTRICTION_SCATTER
     use linalg_errors, only : LA_NO_ERROR
+#ifdef LINALG_HAVE_MKL_PARDISO
+    use linalg_pardiso, only : pardiso_solver
+#endif
     implicit none
 
     integer, parameter :: max_products = 300, restart = 30
@@ -26,11 +30,15 @@ program linalg_elasticity_benchmark
     type(csr_matrix) :: a
     type(csr_operator) :: op
     type(sparse_direct_solver) :: direct
+#ifdef LINALG_HAVE_MKL_PARDISO
+    type(pardiso_solver) :: pardiso
+#endif
+    type(sparse_direct_diagnostics) :: direct_info
     type(amg_preconditioner) :: amg
     type(ilu_preconditioner) :: ilu
     type(msr_matrix) :: factors, empty_factors
     type(iterative_solver_info) :: info
-    integer, allocatable, dimension(:) :: nodes, components, ju
+    integer, allocatable, dimension(:) :: nodes, components, ju, permutation
     real(real64), allocatable, dimension(:,:) :: coordinates
     real(real64), allocatable, dimension(:) :: exact, rhs, x, residual
     real(real64) :: stencil(3,3,3,3,3), t0, assembly_time, operator_time, &
@@ -49,7 +57,14 @@ program linalg_elasticity_benchmark
     if (grid < 2 .or. grid > 1000) error stop 'Grid must be in [2,1000]'
     if (method /= 'amg' .and. method /= 'amg-indexed' .and. &
         method /= 'amg-scatter' .and. method /= 'ilut' .and. &
-        method /= 'chol') error stop 'Unknown benchmark method'
+        method /= 'chol' .and. method /= 'chol-geo' .and. &
+        method /= 'chol-compact' .and. method /= 'chol-geo-compact' .and. &
+        method /= 'pardiso') &
+        error stop 'Unknown benchmark method'
+#ifndef LINALG_HAVE_MKL_PARDISO
+    if (method == 'pardiso') &
+        error stop 'PARDISO was not enabled in this build'
+#endif
     if (3_int64*grid*grid*grid > int(huge(n),int64)) &
         error stop 'Matrix order exceeds the CSR index capacity'
     n = 3*grid**3
@@ -144,20 +159,58 @@ program linalg_elasticity_benchmark
     factor_entries = 0
     factor_bytes = 0
     select case (method)
-    case ('chol')
+#ifdef LINALG_HAVE_MKL_PARDISO
+    case ('pardiso')
+        write(*,'(a)') 'stage: PARDISO analysis'
+        flush(output_unit)
+        t0 = omp_get_wtime()
+        call pardiso%analyze(a, status, matrix_type='positive_definite')
+        analysis_time = omp_get_wtime()-t0
+        if (status /= LA_NO_ERROR) &
+            write(*,'(a,i0)') 'PARDISO status: ', pardiso%backend_status()
+        call require_status(status, 'PARDISO analysis')
+        write(*,'(a,f12.3)') 'analysis seconds: ', analysis_time
+        write(*,'(a)') 'stage: PARDISO factorization'
+        flush(output_unit)
+        t0 = omp_get_wtime()
+        call pardiso%factor(a, status)
+        setup_time = omp_get_wtime()-t0
+        if (status /= LA_NO_ERROR) &
+            write(*,'(a,i0)') 'PARDISO status: ', pardiso%backend_status()
+        call require_status(status, 'PARDISO factorization')
+#endif
+    case ('chol', 'chol-geo', 'chol-compact', 'chol-geo-compact')
         write(*,'(a)') 'stage: Cholesky analysis'
         flush(output_unit)
         t0 = omp_get_wtime()
-        call direct%analyze(a, status, ordering='nd', &
-            matrix_type='positive_definite')
+        if (method == 'chol-geo' .or. method == 'chol-geo-compact') then
+            allocate(permutation(n))
+            pos = 0
+            call geometric_order(1, grid, 1, grid, 1, grid)
+            if (pos /= n) error stop 'Invalid geometric ordering'
+            call direct%analyze(a, status, permutation=permutation, &
+                matrix_type='positive_definite')
+            deallocate(permutation)
+        else
+            call direct%analyze(a, status, ordering='nd', &
+                matrix_type='positive_definite')
+        end if
         analysis_time = omp_get_wtime()-t0
+        direct_info = direct%get_diagnostics()
+        call report_direct_info(direct_info)
         call require_status(status, 'Cholesky analysis')
         write(*,'(a,f12.3)') 'analysis seconds: ', analysis_time
         write(*,'(a)') 'stage: Cholesky factorization'
         flush(output_unit)
         t0 = omp_get_wtime()
-        call direct%factor(a, status)
+        call direct%factor(a, status, compact_workspace= &
+            method == 'chol-compact' .or. method == 'chol-geo-compact')
         setup_time = omp_get_wtime()-t0
+        direct_info = direct%get_diagnostics()
+        write(*,'(a,l1)') 'parallel factor path: ', direct_info%parallel_factor
+        if (len_trim(direct_info%failure) > 0) &
+            write(*,'(a,a)') 'Cholesky failure detail: ', &
+                trim(direct_info%failure)
         call require_status(status, 'Cholesky factorization')
         factor_entries = direct%factor_nonzeros()
     case ('amg', 'amg-indexed', 'amg-scatter')
@@ -197,7 +250,7 @@ program linalg_elasticity_benchmark
         write(*,'(a,i0)') 'ILUT factor array bytes: ', factor_bytes
     flush(output_unit)
 
-    if (method /= 'chol') then
+    if (index(method, 'chol') /= 1 .and. method /= 'pardiso') then
         t0 = omp_get_wtime()
         op = csr_operator(a)
         operator_time = omp_get_wtime()-t0
@@ -207,7 +260,14 @@ program linalg_elasticity_benchmark
     flush(output_unit)
     t0 = omp_get_wtime()
     select case (method)
-    case ('chol')
+#ifdef LINALG_HAVE_MKL_PARDISO
+    case ('pardiso')
+        allocate(x(n))
+        call pardiso%solve(rhs, x, status)
+        if (status /= LA_NO_ERROR) &
+            write(*,'(a,i0)') 'PARDISO status: ', pardiso%backend_status()
+#endif
+    case ('chol', 'chol-geo', 'chol-compact', 'chol-geo-compact')
         allocate(x(n))
         call direct%solve(rhs, x, status)
     case ('amg', 'amg-indexed', 'amg-scatter')
@@ -220,7 +280,7 @@ program linalg_elasticity_benchmark
     solve_time = omp_get_wtime()-t0
     write(*,'(a,i0,a,f12.3)') 'solve status: ', status, &
         ', solve seconds: ', solve_time
-    if (method /= 'chol') &
+    if (index(method, 'chol') /= 1 .and. method /= 'pardiso') &
         write(*,'(a,i0,a,i0)') 'matrix applications: ', info%matvecs, &
             ', preconditioner applications: ', info%preconditioner_applications
     flush(output_unit)
@@ -236,6 +296,73 @@ program linalg_elasticity_benchmark
     write(*,'(a)') 'result: success'
 
 contains
+
+    ! --------------------------------------------------------------------------
+    recursive subroutine geometric_order(x1, x2, y1, y2, z1, z2)
+        !! Order subboxes before their one-node geometric separator plane.
+        integer, intent(in) :: x1
+            !! First node coordinate on x.
+        integer, intent(in) :: x2
+            !! Last node coordinate on x.
+        integer, intent(in) :: y1
+            !! First node coordinate on y.
+        integer, intent(in) :: y2
+            !! Last node coordinate on y.
+        integer, intent(in) :: z1
+            !! First node coordinate on z.
+        integer, intent(in) :: z2
+            !! Last node coordinate on z.
+        integer :: mid, ix, iy, iz, component, v, longest
+        if (x1 > x2 .or. y1 > y2 .or. z1 > z2) return
+        longest = max(x2-x1, y2-y1, z2-z1)
+        if (longest <= 1) then
+            do iz = z1, z2
+                do iy = y1, y2
+                    do ix = x1, x2
+                        v = node_index(ix,iy,iz)
+                        do component = 1, 3
+                            pos = pos+1
+                            permutation(pos) = 3*(v-1)+component
+                        end do
+                    end do
+                end do
+            end do
+        else if (x2-x1 == longest) then
+            mid = (x1+x2)/2
+            call geometric_order(x1,mid-1,y1,y2,z1,z2)
+            call geometric_order(mid+1,x2,y1,y2,z1,z2)
+            call geometric_order(mid,mid,y1,y2,z1,z2)
+        else if (y2-y1 == longest) then
+            mid = (y1+y2)/2
+            call geometric_order(x1,x2,y1,mid-1,z1,z2)
+            call geometric_order(x1,x2,mid+1,y2,z1,z2)
+            call geometric_order(x1,x2,mid,mid,z1,z2)
+        else
+            mid = (z1+z2)/2
+            call geometric_order(x1,x2,y1,y2,z1,mid-1)
+            call geometric_order(x1,x2,y1,y2,mid+1,z2)
+            call geometric_order(x1,x2,y1,y2,mid,mid)
+        end if
+    end subroutine
+
+    ! --------------------------------------------------------------------------
+    subroutine report_direct_info(info)
+        !! Print symbolic fill and checked failure details, when available.
+        type(sparse_direct_diagnostics), intent(in) :: info
+            !! Snapshot returned by the direct solver.
+        if (info%fill_available) then
+            write(*,'(a,i0)') 'predicted factor entries: ', info%factor_entries
+        end if
+        if (info%storage_estimate_available) then
+            write(*,'(a,i0)') 'factor index bytes: ', info%factor_index_bytes
+            write(*,'(a,i0)') 'factor value bytes: ', info%factor_value_bytes
+        else if (info%fill_available) then
+            write(*,'(a)') 'factor payload estimate exceeds int64 capacity'
+        end if
+        if (len_trim(info%failure) > 0) &
+            write(*,'(a,a)') 'Cholesky failure detail: ', trim(info%failure)
+        flush(output_unit)
+    end subroutine
 
     ! --------------------------------------------------------------------------
     pure function node_index(ix, iy, iz) result(index)

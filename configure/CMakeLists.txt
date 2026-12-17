@@ -8,6 +8,7 @@ endif()
 
 # By default, static library
 option(BUILD_SHARED_LIBS "Build shared libraries" OFF)
+option(LINALG_ENABLE_MKL_PARDISO "Build the optional oneMKL PARDISO solver" OFF)
 
 # Export all symbols on Windows when building libraries
 SET(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS TRUE)
@@ -33,8 +34,26 @@ set(CMAKE_MODULE_PATH "${CMAKE_MODULE_PATH}" PARENT_SCOPE)
 # generated as that file must know whether a dependency was built here.
 include(FetchContent)
 
-find_package(BLAS)
-find_package(LAPACK)
+if(LINALG_ENABLE_MKL_PARDISO)
+  if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "PARDISO requires a 64-bit target.")
+  endif()
+  if(NOT CMAKE_Fortran_COMPILER_ID MATCHES "Intel|IntelLLVM")
+    message(FATAL_ERROR
+      "PARDISO currently requires an Intel Fortran compiler and Intel OpenMP.")
+  endif()
+  set(MKL_INTERFACE lp64)
+  set(MKL_THREADING intel_thread)
+  set(MKL_LINK dynamic)
+  find_package(MKL CONFIG REQUIRED)
+  set(BLAS_FOUND TRUE)
+  set(LAPACK_FOUND TRUE)
+  set(BLAS_LIBRARIES MKL::MKL)
+  set(LAPACK_LIBRARIES MKL::MKL)
+else()
+  find_package(BLAS)
+  find_package(LAPACK)
+endif()
 find_package(arpackng QUIET)
 
 if (NOT BLAS_FOUND OR NOT LAPACK_FOUND)
@@ -62,6 +81,19 @@ if (NOT BLAS_FOUND OR NOT LAPACK_FOUND)
   endif()
 else()
   set(BUILD_LAPACK_BLAS FALSE)
+endif()
+
+if(LINALG_ENABLE_MKL_PARDISO)
+  if(NOT TARGET BLAS::BLAS)
+    add_library(BLAS::BLAS INTERFACE IMPORTED GLOBAL)
+    set_target_properties(BLAS::BLAS PROPERTIES
+      INTERFACE_LINK_LIBRARIES MKL::MKL)
+  endif()
+  if(NOT TARGET LAPACK::LAPACK)
+    add_library(LAPACK::LAPACK INTERFACE IMPORTED GLOBAL)
+    set_target_properties(LAPACK::LAPACK PROPERTIES
+      INTERFACE_LINK_LIBRARIES MKL::MKL)
+  endif()
 endif()
 
 if (NOT arpackng_FOUND)

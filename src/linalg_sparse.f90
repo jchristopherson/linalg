@@ -48,6 +48,7 @@ module linalg_sparse
     public :: csr_transpose_checked
     public :: sparse_direct_solve
     public :: sparse_direct_solver
+    public :: sparse_direct_diagnostics
     public :: pgmres_solver
     public :: pgmres_solve
     public :: validate_csr_storage
@@ -69,6 +70,25 @@ type :: csr_matrix
 contains
     procedure, public :: get => csr_get_element
     procedure, public :: extract_diagonal => csr_extract_diagonal
+end type
+
+! ------------------------------------------------------------------------------
+type :: sparse_direct_diagnostics
+    !! Symbolic Cholesky fill and the most recent checked failure location.
+    integer(int64) :: factor_entries = 0_int64
+        !! Predicted lower-factor entries when FILL_AVAILABLE is true.
+    integer(int64) :: factor_index_bytes = 0_int64
+        !! Estimated index bytes when STORAGE_ESTIMATE_AVAILABLE is true.
+    integer(int64) :: factor_value_bytes = 0_int64
+        !! Estimated value bytes when STORAGE_ESTIMATE_AVAILABLE is true.
+    logical :: fill_available = .false.
+        !! Whether symbolic counting completed.
+    logical :: storage_estimate_available = .false.
+        !! Whether both factor payload estimates fit in int64.
+    logical :: parallel_factor = .false.
+        !! Whether the most recent Cholesky factor selected the parallel path.
+    character(len=80) :: failure = ''
+        !! Most recent checked Cholesky failure, or blank.
 end type
 
 ! ------------------------------------------------------------------------------
@@ -97,6 +117,8 @@ type :: sparse_direct_solver
         !! The current numerical factors are usable.
     logical :: positive_definite = .false.
         !! Select Cholesky rather than general pivoted LU.
+    type(sparse_direct_diagnostics) :: diagnostics
+        !! Symbolic fill and most recent checked Cholesky failure.
 contains
     procedure, public :: analyze => direct_analyze
     procedure, public :: factor => direct_factor
@@ -104,6 +126,7 @@ contains
     procedure, public :: is_analyzed => direct_is_analyzed
     procedure, public :: is_factored => direct_is_factored
     procedure, public :: factor_nonzeros => direct_factor_nonzeros
+    procedure, public :: get_diagnostics => direct_get_diagnostics
 end type
 
 ! ------------------------------------------------------------------------------
@@ -897,7 +920,7 @@ pure function validate_msr_lu(lu, ju) result(flag)
 end function
 
 subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
-    refinement_steps, matrix_type)
+    refinement_steps, matrix_type, permutation)
     !! Analyze a CSR pattern and cache a symmetric permutation. The optional
     !! RCM and nested dissection are heuristics, not fill or memory guarantees.
     !! Cholesky analysis additionally builds the symbolic lower-factor pattern.
@@ -919,6 +942,9 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
         !! Nonnegative number of correction solves; defaults to one.
     character(len=*), intent(in), optional :: matrix_type
         !! 'general' (default) or 'positive_definite' for Cholesky.
+    integer, optional, intent(in), dimension(:) :: permutation
+        !! One-based new-to-original permutation of 1 through matrix order;
+        !! must have matrix-order entries and cannot be combined with ORDERING.
     type(csr_matrix) :: empty_matrix
     type(sparse_lu_factors) :: empty_factors
     integer, allocatable, dimension(:) :: inverse
@@ -928,6 +954,7 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
     this%analyzed = .false.
     this%factored = .false.
     this%positive_definite = .false.
+    this%diagnostics = sparse_direct_diagnostics()
     this%original = empty_matrix
     this%ordered = empty_matrix
     this%factors = empty_factors
@@ -967,6 +994,10 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
         if (flag /= LA_NO_ERROR) return
     end if
     if (present(ordering)) then
+        if (present(permutation)) then
+            flag = LA_INVALID_INPUT_ERROR
+            return
+        end if
         if (ordering /= 'natural' .and. ordering /= 'rcm' .and. &
             ordering /= 'nd') then
             flag = LA_INVALID_INPUT_ERROR
@@ -994,7 +1025,18 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
     end if
     nnz = size(a%values)
     allocate(this%permutation(n), this%source_index(nnz), inverse(n))
-    if (method == 'rcm') then
+    if (present(permutation)) then
+        flag = LA_INVALID_INPUT_ERROR
+        if (size(permutation) /= n) return
+        inverse = 0
+        do i = 1, n
+            j = permutation(i)
+            if (j < 1 .or. j > n) return
+            if (inverse(j) /= 0) return
+            inverse(j) = i
+        end do
+        this%permutation = permutation
+    else if (method == 'rcm') then
         call direct_rcm_order(a, this%permutation)
     else if (method == 'nd') then
         call direct_nd_order(a, this%permutation)
@@ -1341,10 +1383,20 @@ subroutine direct_cholesky_analyze(this, flag)
     type(csr_matrix) :: at
     integer, allocatable, dimension(:) :: ancestor, mark, counts, next
     integer :: n, k, p, i, previous, stat
-    integer(int64) :: total
+    integer(int64) :: total, index_bytes, value_bytes
     n = size(this%ordered, 1)
-    at = transpose(this%ordered)
-    allocate(this%chol_parent(n), ancestor(n), mark(n), counts(n), next(n))
+    call csr_transpose_checked(this%ordered, at, flag)
+    if (flag /= LA_NO_ERROR) then
+        this%diagnostics%failure = 'analysis transpose allocation or capacity'
+        return
+    end if
+    allocate(this%chol_parent(n), ancestor(n), mark(n), counts(n), next(n), &
+        stat=stat)
+    if (stat /= 0) then
+        flag = LA_OUT_OF_MEMORY_ERROR
+        this%diagnostics%failure = 'symbolic workspace allocation'
+        return
+    end if
     this%chol_parent = 0
     ancestor = 0
     ! Compress ancestor paths as upper-triangular columns are visited to
@@ -1375,17 +1427,42 @@ subroutine direct_cholesky_analyze(this, flag)
             end do
         end do
     end do
-    allocate(this%chol_ptr(n+1))
-    this%chol_ptr(1) = 1
-    total = 1
-    flag = LA_OUT_OF_MEMORY_ERROR
+    total = 0_int64
     do i = 1, n
         total = total+int(counts(i),int64)
-        if (total > int(huge(i),int64)) return
+    end do
+    this%diagnostics%factor_entries = total
+    this%diagnostics%fill_available = .true.
+    index_bytes = int(storage_size(0)/8,int64)
+    value_bytes = int(storage_size(0.0d0)/8,int64)
+    if (total <= huge(total)/value_bytes .and. &
+        total <= huge(total)/index_bytes-int(n,int64)-1_int64) then
+        this%diagnostics%factor_index_bytes = &
+            (total+int(n,int64)+1_int64)*index_bytes
+        this%diagnostics%factor_value_bytes = total*value_bytes
+        this%diagnostics%storage_estimate_available = .true.
+    end if
+    flag = LA_OUT_OF_MEMORY_ERROR
+    if (total >= int(huge(i),int64)) then
+        this%diagnostics%failure = 'factor pointer capacity'
+        return
+    end if
+    allocate(this%chol_ptr(n+1), stat=stat)
+    if (stat /= 0) then
+        this%diagnostics%failure = 'factor pointer allocation'
+        return
+    end if
+    this%chol_ptr(1) = 1
+    total = 1
+    do i = 1, n
+        total = total+int(counts(i),int64)
         this%chol_ptr(i+1) = int(total)
     end do
     allocate(this%chol_rows(int(total)-1), stat=stat)
-    if (stat /= 0) return
+    if (stat /= 0) then
+        this%diagnostics%failure = 'factor row-index allocation'
+        return
+    end if
     do i = 1, n
         this%chol_rows(this%chol_ptr(i)) = i
         next(i) = this%chol_ptr(i)+1
@@ -1407,12 +1484,14 @@ subroutine direct_cholesky_analyze(this, flag)
 end subroutine
 
 ! ------------------------------------------------------------------------------
-subroutine direct_cholesky_factor(this, flag)
+subroutine direct_cholesky_factor(this, flag, compact)
     !! Numerically factor the ordered SPD matrix using its symbolic pattern.
     class(sparse_direct_solver), intent(inout) :: this
         !! Analyzed solver with current ordered coefficients.
     integer, intent(out) :: flag
         !! LA_NO_ERROR, LA_POSITIVE_DEFINITE_ERROR, or allocation failure.
+    logical, intent(in) :: compact
+        !! Derive predecessor columns from slots instead of storing them.
     type(csr_matrix) :: at
     integer, allocatable, dimension(:) :: mark, reach, next
     integer(int64), allocatable, dimension(:) :: key
@@ -1423,17 +1502,28 @@ subroutine direct_cholesky_factor(this, flag)
 
     threads = direct_thread_count(size(this%chol_rows))
     if (threads > 1) then
-        call direct_cholesky_factor_parallel(this, threads, attempted, flag)
+        call direct_cholesky_factor_parallel( &
+            this, threads, attempted, flag, compact)
         if (attempted) return
     end if
     n = size(this%ordered, 1)
-    at = transpose(this%ordered)
+    call csr_transpose_checked(this%ordered, at, flag)
+    if (flag /= LA_NO_ERROR) then
+        this%diagnostics%failure = 'factor transpose allocation or capacity'
+        return
+    end if
     if (allocated(this%chol_values)) deallocate(this%chol_values)
     allocate(this%chol_values(size(this%chol_rows)), stat=stat)
     flag = LA_OUT_OF_MEMORY_ERROR
-    if (stat /= 0) return
+    if (stat /= 0) then
+        this%diagnostics%failure = 'factor value allocation'
+        return
+    end if
     allocate(mark(n), reach(n), next(n), key(n), work(n), stat=stat)
-    if (stat /= 0) return
+    if (stat /= 0) then
+        this%diagnostics%failure = 'serial factor workspace allocation'
+        return
+    end if
     mark = 0
     work = 0.0d0
     next = this%chol_ptr(:n)+1
@@ -1480,7 +1570,8 @@ subroutine direct_cholesky_factor(this, flag)
 end subroutine
 
 ! ------------------------------------------------------------------------------
-subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
+subroutine direct_cholesky_factor_parallel( &
+    this, requested, attempted, flag, compact)
     !! Factor independent elimination-tree levels in parallel when worthwhile.
     !! A row only reads completed descendant rows and writes its own entries.
     class(sparse_direct_solver), intent(inout) :: this
@@ -1491,6 +1582,8 @@ subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
         !! True if the parallel path was selected, including allocation errors.
     integer, intent(out) :: flag
         !! LA_NO_ERROR, LA_POSITIVE_DEFINITE_ERROR, or allocation failure.
+    logical, intent(in) :: compact
+        !! Trade binary searches for a smaller row-index workspace.
     type(csr_matrix) :: at
     integer, allocatable, dimension(:) :: level, level_ptr, level_rows, next
     integer, allocatable, dimension(:) :: row_ptr, row_columns, row_slots
@@ -1506,6 +1599,7 @@ subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
     n = size(this%ordered, 1)
     allocate(level(n), stat=stat)
     if (stat /= 0) then
+        this%diagnostics%failure = 'parallel level allocation'
         attempted = .true.
         return
     end if
@@ -1517,6 +1611,7 @@ subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
     levels = maxval(level)
     allocate(level_ptr(levels+1), level_work(levels), stat=stat)
     if (stat /= 0) then
+        this%diagnostics%failure = 'parallel level workspace allocation'
         attempted = .true.
         return
     end if
@@ -1544,10 +1639,22 @@ subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
     if (threads < 2 .or. parallel_work == 0 .or. &
         parallel_work < sum(level_work)/5) return
     attempted = .true.
+    this%diagnostics%parallel_factor = .true.
     allocate(level_rows(n), next(max(n,levels)), row_ptr(n+1), &
-        row_columns(size(this%chol_rows)-n), &
         row_slots(size(this%chol_rows)-n), work(n,threads), stat=stat)
-    if (stat /= 0) return
+    if (stat /= 0) then
+        this%diagnostics%failure = 'parallel factor workspace allocation'
+        return
+    end if
+    if (compact) then
+        allocate(row_columns(0), stat=stat)
+    else
+        allocate(row_columns(size(this%chol_rows)-n), stat=stat)
+    end if
+    if (stat /= 0) then
+        this%diagnostics%failure = 'parallel column workspace allocation'
+        return
+    end if
     level_ptr(1) = 1
     do l = 1, levels
         level_ptr(l+1) = level_ptr(l+1)+level_ptr(l)
@@ -1573,15 +1680,22 @@ subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
     do i = 1, n
         do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
             k = this%chol_rows(p)
-            row_columns(next(k)) = i
+            if (.not.compact) row_columns(next(k)) = i
             row_slots(next(k)) = p
             next(k) = next(k)+1
         end do
     end do
     if (allocated(this%chol_values)) deallocate(this%chol_values)
     allocate(this%chol_values(size(this%chol_rows)), stat=stat)
-    if (stat /= 0) return
-    at = transpose(this%ordered)
+    if (stat /= 0) then
+        this%diagnostics%failure = 'factor value allocation'
+        return
+    end if
+    call csr_transpose_checked(this%ordered, at, flag)
+    if (flag /= LA_NO_ERROR) then
+        this%diagnostics%failure = 'factor transpose allocation or capacity'
+        return
+    end if
     work = 0.0d0
     failed = 0
     !$omp parallel default(shared) private(l,k,i,tid,row_flag,width) &
@@ -1595,7 +1709,7 @@ subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
             do i = level_ptr(l), level_ptr(l+1)-1
                 k = level_rows(i)
                 call direct_cholesky_row(this, at, k, row_ptr, row_columns, &
-                    row_slots, work(:,tid), row_flag)
+                    row_slots, work(:,tid), row_flag, compact)
                 if (row_flag /= LA_NO_ERROR) failed = 1
             end do
             !$omp end do
@@ -1604,7 +1718,7 @@ subroutine direct_cholesky_factor_parallel(this, requested, attempted, flag)
             do i = level_ptr(l), level_ptr(l+1)-1
                 k = level_rows(i)
                 call direct_cholesky_row(this, at, k, row_ptr, row_columns, &
-                    row_slots, work(:,tid), row_flag)
+                    row_slots, work(:,tid), row_flag, compact)
                 if (row_flag /= LA_NO_ERROR) then
                     failed = 1
                     exit
@@ -1624,7 +1738,7 @@ end subroutine
 
 ! ------------------------------------------------------------------------------
 subroutine direct_cholesky_row(this, at, k, row_ptr, row_columns, row_slots, &
-    work, flag)
+    work, flag, compact)
     !! Compute one row using completed descendant rows and private workspace.
     class(sparse_direct_solver), intent(inout) :: this
         !! Solver whose completed factor entries are read and row K is written.
@@ -1642,6 +1756,8 @@ subroutine direct_cholesky_row(this, at, k, row_ptr, row_columns, row_slots, &
         !! Thread-private, initially zero workspace.
     integer, intent(out) :: flag
         !! LA_NO_ERROR or LA_POSITIVE_DEFINITE_ERROR.
+    logical, intent(in) :: compact
+        !! Whether predecessor columns must be recovered from factor slots.
     integer :: p, t, i, j, slot
     real(real64) :: value, diagonal
 
@@ -1652,8 +1768,12 @@ subroutine direct_cholesky_row(this, at, k, row_ptr, row_columns, row_slots, &
     diagonal = work(k)
     flag = LA_POSITIVE_DEFINITE_ERROR
     do t = row_ptr(k), row_ptr(k+1)-1
-        i = row_columns(t)
         slot = row_slots(t)
+        if (compact) then
+            i = direct_factor_column(this%chol_ptr, slot)
+        else
+            i = row_columns(t)
+        end if
         value = work(i)/this%chol_values(this%chol_ptr(i))
         if (.not.ieee_is_finite(value)) return
         do p = this%chol_ptr(i)+1, slot-1
@@ -1667,10 +1787,36 @@ subroutine direct_cholesky_row(this, at, k, row_ptr, row_columns, row_slots, &
     this%chol_values(this%chol_ptr(k)) = sqrt(diagonal)
     work(k) = 0.0d0
     do t = row_ptr(k), row_ptr(k+1)-1
-        work(row_columns(t)) = 0.0d0
+        if (compact) then
+            i = direct_factor_column(this%chol_ptr, row_slots(t))
+        else
+            i = row_columns(t)
+        end if
+        work(i) = 0.0d0
     end do
     flag = LA_NO_ERROR
 end subroutine
+
+! ------------------------------------------------------------------------------
+pure integer function direct_factor_column(ptr, slot) result(column)
+    !! Find the factor column containing SLOT in increasing column pointers.
+    integer, intent(in), dimension(:) :: ptr
+        !! One-based factor column pointers.
+    integer, intent(in) :: slot
+        !! Valid position in the factor.
+    integer :: low, high, middle
+    low = 1
+    high = size(ptr)-1
+    do while (low < high)
+        middle = low+(high-low+1)/2
+        if (ptr(middle) <= slot) then
+            low = middle
+        else
+            high = middle-1
+        end if
+    end do
+    column = low
+end function
 
 ! ------------------------------------------------------------------------------
 subroutine direct_cholesky_solve(this, b, x)
@@ -1768,7 +1914,7 @@ integer function direct_thread_count(work) result(threads)
 end function
 
 ! ------------------------------------------------------------------------------
-subroutine direct_factor(this, a, flag)
+subroutine direct_factor(this, a, flag, compact_workspace)
     !! Refactor values with an exactly matching analyzed CSR layout. Any
     !! failure invalidates previous factors but preserves the analysis.
     class(sparse_direct_solver), intent(inout) :: this
@@ -1780,8 +1926,16 @@ subroutine direct_factor(this, a, flag)
         !! changed or nonsymmetric pattern/values, LA_SINGULAR_MATRIX_ERROR
         !! for LU, LA_POSITIVE_DEFINITE_ERROR for Cholesky, or an index,
         !! allocation, or numerical error.
+    logical, optional, intent(in) :: compact_workspace
+        !! For parallel Cholesky, omit predecessor-column storage at the
+        !! expense of binary searches. Defaults to false; ignored for LU.
     integer :: n, i, ierr, threads
+    logical :: compact
+    compact = .false.
+    if (present(compact_workspace)) compact = compact_workspace
     this%factored = .false.
+    this%diagnostics%failure = ''
+    this%diagnostics%parallel_factor = .false.
     flag = LA_NOT_INITIALIZED_ERROR
     if (.not.this%analyzed) return
     flag = validate_csr_storage(a)
@@ -1810,7 +1964,7 @@ subroutine direct_factor(this, a, flag)
         end do
     end if
     if (this%positive_definite) then
-        call direct_cholesky_factor(this, flag)
+        call direct_cholesky_factor(this, flag, compact)
         if (flag /= LA_NO_ERROR) return
     else
         call sparse_lu_factor(n, this%ordered%values, &
@@ -1946,6 +2100,16 @@ pure function direct_is_factored(this) result(ready)
     logical :: ready
         !! True after successful numerical factorization.
     ready = this%factored
+end function
+
+! ------------------------------------------------------------------------------
+pure function direct_get_diagnostics(this) result(info)
+    !! Return symbolic Cholesky fill and the last checked failure location.
+    class(sparse_direct_solver), intent(in) :: this
+        !! Solver whose diagnostic state is queried.
+    type(sparse_direct_diagnostics) :: info
+        !! Diagnostic snapshot; fill is valid only when FILL_AVAILABLE is true.
+    info = this%diagnostics
 end function
 
 ! ------------------------------------------------------------------------------

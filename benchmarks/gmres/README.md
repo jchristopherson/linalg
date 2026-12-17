@@ -26,13 +26,22 @@ $env:OMP_NUM_THREADS = '4'
 .\build\gfortran-release-static\benchmarks\gmres\linalg_elasticity_benchmark.exe 56 amg
 ```
 
-The executable accepts `amg`, `amg-indexed`, `amg-scatter`, `ilut`, or
-`chol`. The AMG methods respectively select a stored transpose, an indexed
+The executable accepts `amg`, `amg-indexed`, `amg-scatter`, `ilut`,
+`chol`, `chol-geo`, `chol-compact`, or `chol-geo-compact`. With
+`LINALG_ENABLE_MKL_PARDISO=ON`, it also accepts `pardiso` for oneMKL's
+positive-definite direct solver. The AMG methods
+respectively select a stored transpose, an indexed
 transpose, or scatter restriction. All use rigid-body candidates constructed
 from the node coordinates. ILUT uses a `1e-3` drop tolerance.
 Both iterative methods use restarted GMRES with restart 30, a 300-product
 budget, and relative tolerance `1e-8`. Cholesky uses nested dissection and the
-library's default one refinement step. Setup timings include ILUT factor
+library's default one refinement step. `chol-geo` uses a benchmark-specific
+geometric nested-dissection permutation: it groups the three displacement DOFs
+at each node and recursively splits the longest coordinate axis with a
+one-node separator plane. This exploits the regular mesh and is not a general
+unstructured-mesh ordering. The `-compact` variants request the reduced
+parallel factor workspace. The benchmark reports whether that path was
+actually selected. Setup timings include ILUT factor
 construction and preconditioner copying or AMG hierarchy construction;
 Cholesky reports symbolic analysis separately. The time to construct GMRES's
 owned CSR operator is reported separately. Matrix assembly and right-hand
@@ -58,8 +67,11 @@ such, not as a successful solve. The job object may cause an allocation to fail
 before the process reaches the cap. The time and available-memory safeguards
 are sampled and may miss brief excursions. Run on a machine with sufficient
 headroom, and choose lower limits when sharing it. Output files are not
-overwritten. Set the runtime library path before running; the runner fixes
-OpenMP dynamic teams off and limits OpenBLAS/MKL to one thread.
+overwritten. Set the runtime library path before running; the runner disables
+dynamic teams and limits OpenBLAS/MKL to one thread for the native and
+iterative methods. For `pardiso`, it sets `MKL_NUM_THREADS` to the requested
+thread count and disables MKL dynamic threading. The reported OpenMP team
+size is not an independent measurement of PARDISO's internal thread usage.
 To compare the three restriction strategies, pass
 `-Methods amg,amg-indexed,amg-scatter` to the runner.
 Use `-MaxPrivateMiB 6144` to raise the process limit to 6 GiB when the machine
@@ -68,6 +80,31 @@ has sufficient headroom.
 The direct factorization and AMG hierarchy can require substantially more
 memory than the input matrix. Their scalability, the relative method timings,
 and any benefit from additional threads must be measured for each workload.
+
+### oneMKL PARDISO comparison
+
+These are single runs on the same shared Windows machine described below,
+using Intel Fortran 2026.2.1, oneMKL 2026.2, and a release build. Each run
+had the 6144 MiB process commit cap, 600-second limit, and 1536 MiB physical
+memory reserve. Unlike the native and iterative runs below, this build used
+Intel Fortran and oneMKL rather than GNU Fortran and the local BLAS; timings
+are therefore not a controlled compiler or library comparison.
+Analysis time includes CSR validation, sorting, and conversion for PARDISO.
+
+| DOFs | Requested threads | Analysis (s) | Factor (s) | Solve (s) | Peak commit (MiB) |
+|---:|---:|---:|---:|---:|---:|
+| 255,552 | 1 | 5.483 | 38.649 | 0.868 | 3,709.3 |
+| 255,552 | 2 | 3.851 | 24.856 | 0.730 | 3,760.1 |
+| 255,552 | 4 | 2.807 | 18.073 | 0.661 | 3,867.4 |
+| 255,552 | 8 | 3.164 | 21.143 | 0.968 | 4,026.1 |
+
+All four 255,552-DOF solves passed the residual check; their true relative
+residuals were approximately `4.6e-14`. At 526,848 DOFs, analysis completed
+but PARDISO returned `-2` (insufficient memory) in factorization for every
+thread count. At 985,527 DOFs it returned `-2` during analysis for every
+thread count. The job limit can reject an allocation before the measured
+peak reaches 6144 MiB. These failures do not establish the uncapped memory
+requirement.
 
 ### Original example results
 
@@ -230,6 +267,50 @@ sizes, respectively; ILUT used 40, 49, and 62 at the three sizes. All
 successful solves passed the `1e-8` true relative residual check. No runs were
 stopped by the time or sampled memory-reserve safeguards. These single runs on
 a shared machine are not general performance guarantees.
+
+### Cholesky ordering and workspace investigation
+
+The following single runs use the Windows machine, compiler, thread controls,
+and 6144 MiB process cap described above. Analysis counts the exact symbolic
+lower-factor entries before allocation. The payload estimate below contains
+only factor row indices, column pointers, and values; it excludes matrix
+copies, numerical workspace, and runtime overhead.
+
+| DOFs | Ordering | Predicted L entries | Factor payload (GiB) | Result, 1 thread |
+|---:|---|---:|---:|---|
+| 255,552 | Graph ND | 687,313,384 | 7.68 | Factor value allocation failed |
+| 255,552 | Geometric ND | 327,152,139 | 3.66 | Factorization exceeded 600 s |
+| 526,848 | Graph ND | 1,968,395,671 | 22.00 | Factor row-index allocation failed |
+| 526,848 | Geometric ND | 894,194,579 | 10.00 | Factor value allocation failed |
+| 985,527 | Graph ND | 4,733,774,745 | 52.91 | Factor pointer capacity exceeded |
+| 985,527 | Geometric ND | 2,137,795,314 | 23.90 | Factor row-index allocation failed |
+
+The 255,552-DOF geometric run reached a 4,392.1 MiB process peak before
+the time limit; it did not finish, so neither its full memory requirement nor
+its residual is known. Allocation failures were observed under the 6 GiB job
+limit and do not alone prove that the job limit, rather than another system
+commit limit, caused them.
+
+The ordering benefit was also measured on smaller meshes, with four requested
+threads. Both runs completed and verified the true relative residual.
+
+| DOFs | Ordering | Factor entries | Analysis (s) | Factor (s) | Peak commit (MiB) |
+|---:|---|---:|---:|---:|---:|
+| 24,000 | Graph ND | 22,494,863 | 0.368 | 23.656 | 315.7 |
+| 24,000 | Geometric ND | 11,363,217 | 0.145 | 5.789 | 188.1 |
+| 65,856 | Graph ND | 101,826,949 | 1.650 | 206.291 | 1,328.9 |
+| 65,856 | Geometric ND | 48,047,379 | 0.648 | 43.304 | 712.3 |
+
+For the 24,000-DOF mesh, both orderings selected the serial numerical path
+despite requesting four threads; compact workspace consequently did not
+change its allocation. To exercise the parallel path separately, a synthetic
+block-diagonal SPD problem with 512 dense 128-by-128 blocks and 4,227,072
+factor entries was measured at four threads. Standard versus compact
+workspace used 504.9 versus 489.0 MiB peak process commit and 0.458 versus
+0.573 seconds for factorization; both had a `3.98e-16` true relative residual.
+This independent-block workload is not representative of a connected
+elasticity mesh, and the difference in single-run times is not a general
+performance guarantee.
 
 ## 3D finite-element AMG benchmark
 

@@ -353,6 +353,24 @@ Setup releases intermediate coarse products after each level and forms
 elasticity interpolation in place. Peak setup memory can nevertheless be
 substantially larger than the persistent hierarchy.
 
+Both AMG setup routines accept an optional `restriction` strategy:
+
+* `AMG_RESTRICTION_TRANSPOSE` (default) stores the full CSR transpose of
+  interpolation.
+* `AMG_RESTRICTION_INDEXED` stores transpose row and column indices plus
+  positions referring to the interpolation values, avoiding duplicated values.
+* `AMG_RESTRICTION_SCATTER` stores no transpose and applies restriction from
+  interpolation. Parallel applications allocate one coarse vector per thread;
+  calls inside an OpenMP region use serial restriction to avoid nested teams.
+
+The latter two are experimental alternatives. Both use a temporary indexed
+transpose to construct Galerkin coarse operators; scatter discards it after
+each level. Parallel scatter changes floating-point summation order. An invalid
+strategy returns `LA_INVALID_INPUT_ERROR` during setup. Workspace allocation
+failure during `apply` terminates with `error stop`. As with other setup
+temporaries and apply workspaces, scatter's per-thread vectors are not included
+in `storage_bytes()`.
+
 The `csr_matmul_checked` and `csr_transpose_checked` subroutines in
 `linalg_sparse` write into an owned output and return `LA_NO_ERROR` or an
 allocation/index-capacity error; multiplication also checks dimensions. Their
@@ -360,6 +378,9 @@ input CSR storage must already be valid, and outputs are uninitialized on
 failure. Outputs must not alias the inputs. The ordinary `matmul` and
 `transpose` forms terminate on a checked
 allocation or index-capacity failure.
+`csr_indexed_matmul_checked` provides the same checked allocation behavior
+for a left CSR operand whose entries refer to a separate value array. Its
+caller must provide valid, dimensionally compatible CSR arrays and indices.
 
 AMG sparse products choose at most one thread per 50,000 stored entries, up
 to the OpenMP runtime limits, and do not create nested teams when called inside

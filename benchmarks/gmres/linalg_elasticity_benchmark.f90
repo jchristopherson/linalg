@@ -14,7 +14,9 @@ program linalg_elasticity_benchmark
     use linalg, only : csr_matrix, csr_operator, msr_matrix, &
         ilu_preconditioner, amg_preconditioner, iterative_solver_info, &
         sparse_direct_solver, create_empty_csr_matrix, matmul, &
-        elasticity_amg_setup, lu_factor, gmres_solve, size
+        elasticity_amg_setup, lu_factor, gmres_solve, size, &
+        AMG_RESTRICTION_TRANSPOSE, AMG_RESTRICTION_INDEXED, &
+        AMG_RESTRICTION_SCATTER
     use linalg_errors, only : LA_NO_ERROR
     implicit none
 
@@ -35,18 +37,19 @@ program linalg_elasticity_benchmark
         analysis_time, setup_time, solve_time, residual_norm, error_norm, pi
     integer(int64) :: nnz64, factor_entries, factor_bytes
     integer :: grid, n, nnz, i, j, k, dx, dy, dz, c, e, node, column, &
-        row, pos, status, threads
+        row, pos, status, threads, restriction
     character(len=32) :: arg, method
 
     if (command_argument_count() /= 2) &
-        error stop 'Usage: elasticity_benchmark grid amg|ilut|chol'
+        error stop 'Usage: elasticity_benchmark grid method'
     call get_command_argument(1, arg)
     read(arg, *, iostat=status) grid
     if (status /= 0) error stop 'Invalid grid size'
     call get_command_argument(2, method)
     if (grid < 2 .or. grid > 1000) error stop 'Grid must be in [2,1000]'
-    if (method /= 'amg' .and. method /= 'ilut' .and. method /= 'chol') &
-        error stop 'Method must be amg, ilut, or chol'
+    if (method /= 'amg' .and. method /= 'amg-indexed' .and. &
+        method /= 'amg-scatter' .and. method /= 'ilut' .and. &
+        method /= 'chol') error stop 'Unknown benchmark method'
     if (3_int64*grid*grid*grid > int(huge(n),int64)) &
         error stop 'Matrix order exceeds the CSR index capacity'
     n = 3*grid**3
@@ -157,12 +160,16 @@ program linalg_elasticity_benchmark
         setup_time = omp_get_wtime()-t0
         call require_status(status, 'Cholesky factorization')
         factor_entries = direct%factor_nonzeros()
-    case ('amg')
+    case ('amg', 'amg-indexed', 'amg-scatter')
+        restriction = AMG_RESTRICTION_TRANSPOSE
+        if (method == 'amg-indexed') restriction = AMG_RESTRICTION_INDEXED
+        if (method == 'amg-scatter') restriction = AMG_RESTRICTION_SCATTER
         write(*,'(a)') 'stage: elasticity AMG setup'
         flush(output_unit)
         t0 = omp_get_wtime()
         call elasticity_amg_setup(a, amg, status, nodes, &
-            coordinates=coordinates, components=components)
+            coordinates=coordinates, components=components, &
+            restriction=restriction)
         setup_time = omp_get_wtime()-t0
         call require_status(status, 'elasticity AMG setup')
         write(*,'(a,i0,a,i0,a,i0)') 'AMG levels: ', amg%level_count(), &
@@ -203,7 +210,7 @@ program linalg_elasticity_benchmark
     case ('chol')
         allocate(x(n))
         call direct%solve(rhs, x, status)
-    case ('amg')
+    case ('amg', 'amg-indexed', 'amg-scatter')
         call gmres_solve(op, rhs, x, preconditioner=amg, tol=tolerance, &
             im=restart, maxits=max_products, flag=status, info=info)
     case ('ilut')

@@ -14,7 +14,7 @@ Directory for the per-case output and results.csv. Existing results are rejected
 .PARAMETER Grids
 Interior nodes per dimension; 56 and 69 yield 526848 and 985527 DOFs.
 .PARAMETER Methods
-Selected methods: amg, ilut, and chol.
+Selected methods: amg, amg-indexed, amg-scatter, ilut, and chol.
 .PARAMETER Threads
 OpenMP thread counts to test.
 .PARAMETER MaxSeconds
@@ -28,7 +28,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Executable,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [int[]]$Grids = @(56, 69),
-    [ValidateSet('amg', 'ilut', 'chol')][string[]]$Methods = @('amg', 'ilut', 'chol'),
+    [ValidateSet('amg', 'amg-indexed', 'amg-scatter', 'ilut', 'chol')]
+    [string[]]$Methods = @('amg', 'ilut', 'chol'),
     [int[]]$Threads = @(1, 2, 4, 8),
     [int]$MaxSeconds = 600,
     [long]$MaxPrivateMiB = 4096,

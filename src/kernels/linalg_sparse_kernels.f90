@@ -167,7 +167,7 @@ end subroutine
 
 ! ------------------------------------------------------------------------------
 pure subroutine csr_product_arrays(m, k, n, av, ac, ai, bv, bc, bi, &
-    cv, cc, ci, flag)
+    cv, cc, ci, flag, value_indices)
     !! Computes C = A*B for CSR matrices A (M-by-K) and B (K-by-N) using
     !! Gustavson's row-merge algorithm. A symbolic pass counts distinct
     !! columns exactly and checks the capacity of default-integer CSR pointers.
@@ -199,9 +199,13 @@ pure subroutine csr_product_arrays(m, k, n, av, ac, ai, bv, bc, bi, &
     integer, optional, intent(out) :: flag
         !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR. On failure all output
         !! arrays are unallocated.
+    integer, optional, intent(in), dimension(:) :: value_indices
+        !! When present, AV(VALUE_INDICES(P)) supplies A's Pth entry.
+        !! Indices must be valid and cover all entries of A.
 
     integer :: i, p, q, idx, j, row_count, total, stat
     integer, allocatable :: marker(:), slot(:)
+    real(real64) :: left_value
 
     if (present(flag)) flag = LA_OUT_OF_MEMORY_ERROR
     if (m == huge(m)) then
@@ -246,16 +250,21 @@ pure subroutine csr_product_arrays(m, k, n, av, ac, ai, bv, bc, bi, &
     do i = 1, m
         idx = ci(i)
         do p = ai(i), ai(i+1) - 1
+            if (present(value_indices)) then
+                left_value = av(value_indices(p))
+            else
+                left_value = av(p)
+            end if
             do q = bi(ac(p)), bi(ac(p)+1) - 1
                 j = bc(q)
                 if (marker(j) /= i) then
                     marker(j) = i
                     slot(j) = idx
                     cc(idx) = j
-                    cv(idx) = av(p) * bv(q)
+                    cv(idx) = left_value * bv(q)
                     idx = idx + 1
                 else
-                    cv(slot(j)) = cv(slot(j)) + av(p) * bv(q)
+                    cv(slot(j)) = cv(slot(j)) + left_value * bv(q)
                 end if
             end do
         end do

@@ -7,11 +7,12 @@ module linalg_amg
     use iso_fortran_env, only : real64, int64
     use ieee_arithmetic, only : ieee_is_finite
     use omp_lib, only : omp_in_parallel, omp_get_max_threads, &
-        omp_get_thread_limit
+        omp_get_thread_limit, omp_get_thread_num
     use lapack, only : dpotrf, dpotrs
     use linalg_linear_operators, only : linear_operator
     use linalg_sparse, only : csr_matrix, size, create_empty_csr_matrix, &
-        validate_csr_storage, csr_matmul_checked, csr_transpose_checked
+        validate_csr_storage, csr_matmul_checked, csr_transpose_checked, &
+        csr_indexed_matmul_checked
     use linalg_errors, only : LA_NO_ERROR, LA_MATRIX_NOT_SQUARE_ERROR, &
         LA_CONVERGENCE_ERROR, LA_OUT_OF_MEMORY_ERROR, &
         LA_POSITIVE_DEFINITE_ERROR, LA_INVALID_OPERATION_ERROR, &
@@ -21,16 +22,34 @@ module linalg_amg
     public :: amg_preconditioner
     public :: amg_setup
     public :: elasticity_amg_setup
+    public :: AMG_RESTRICTION_TRANSPOSE
+    public :: AMG_RESTRICTION_INDEXED
+    public :: AMG_RESTRICTION_SCATTER
+
+    integer, parameter :: AMG_RESTRICTION_TRANSPOSE = 1
+        !! Store the complete interpolation transpose.
+    integer, parameter :: AMG_RESTRICTION_INDEXED = 2
+        !! Store transpose indices referencing interpolation values.
+    integer, parameter :: AMG_RESTRICTION_SCATTER = 3
+        !! Apply restriction by scattering interpolation entries.
 
     integer, parameter :: max_levels = 20, coarse_limit = 64
         !! Bounds on hierarchy depth and dense coarse factorization order.
     integer, parameter :: parallel_nnz = 50000
         !! Minimum estimated sparse work per requested OpenMP thread.
 
+    type :: restriction_index
+        !! Transposed interpolation structure referring to P's value array.
+        integer, allocatable, dimension(:) :: rows, columns, positions
+            !! CSR row pointers, fine-row indices, and positions in P.
+    end type
+
     type :: amg_level
         !! Matrix and interpolation operators for one hierarchy level.
         type(csr_matrix) :: a, p, pt
             !! Level operator, interpolation, and restriction.
+        type(restriction_index) :: indexed
+            !! Optional transpose structure without duplicated values.
         real(real64), allocatable, dimension(:) :: inverse_diagonal
             !! Reciprocal positive diagonal of A.
         real(real64) :: omega = 0.0d0
@@ -47,6 +66,8 @@ module linalg_amg
             !! Lower Cholesky factor unless the coarsest matrix is diagonal.
         integer :: nlevels = 0
             !! Number of initialized levels.
+        integer :: restriction = AMG_RESTRICTION_TRANSPOSE
+            !! Storage and application strategy for restriction.
         logical :: diagonal_coarse = .false.
             !! Whether the final level can be solved by diagonal scaling.
     contains
@@ -60,7 +81,7 @@ module linalg_amg
 contains
 
 ! ------------------------------------------------------------------------------
-subroutine amg_setup(a, preconditioner, flag)
+subroutine amg_setup(a, preconditioner, flag, restriction)
     !! Prepare a fixed smoothed-aggregation hierarchy. Symmetry and positive
     !! definiteness are caller requirements; positive diagonals and the coarse
     !! Cholesky factor are checked, but do not establish either property.
@@ -72,17 +93,30 @@ subroutine amg_setup(a, preconditioner, flag)
         !! Prepared fixed approximate inverse, independently owning the data.
     integer, intent(out) :: flag
         !! LA_NO_ERROR on success; otherwise a CSR validation status,
-        !! LA_MATRIX_NOT_SQUARE_ERROR, LA_CONVERGENCE_ERROR if coarsening
-        !! stalls, LA_OUT_OF_MEMORY_ERROR for checked allocations or CSR
-        !! index capacity, or
+        !! LA_MATRIX_NOT_SQUARE_ERROR, LA_INVALID_INPUT_ERROR for an invalid
+        !! restriction strategy, LA_CONVERGENCE_ERROR if coarsening stalls,
+        !! LA_OUT_OF_MEMORY_ERROR for checked allocations or CSR index capacity,
+        !! or
         !! LA_POSITIVE_DEFINITE_ERROR / LA_INVALID_OPERATION_ERROR for
         !! invalid diagonal or coarse numerical data.
-    call build_hierarchy(a, preconditioner, flag)
+    integer, optional, intent(in) :: restriction
+        !! AMG_RESTRICTION_TRANSPOSE (default), AMG_RESTRICTION_INDEXED, or
+        !! AMG_RESTRICTION_SCATTER. Invalid values return
+        !! LA_INVALID_INPUT_ERROR.
+    integer :: mode
+
+    mode = AMG_RESTRICTION_TRANSPOSE
+    if (present(restriction)) mode = restriction
+    if (.not.valid_restriction(mode)) then
+        flag = LA_INVALID_INPUT_ERROR
+        return
+    end if
+    call build_hierarchy(a, preconditioner, flag, mode)
 end subroutine
 
 ! ------------------------------------------------------------------------------
 subroutine elasticity_amg_setup(a, preconditioner, flag, nodes, coordinates, &
-    components, candidates)
+    components, candidates, restriction)
     !! Prepare an elasticity-aware smoothed-aggregation preconditioner.
     !!
     !! Exactly one of COORDINATES and CANDIDATES is required. The former
@@ -115,12 +149,20 @@ subroutine elasticity_amg_setup(a, preconditioner, flag, nodes, coordinates, &
         !! Finite (matrix order, number of modes) near-nullspace vectors, with
         !! 1 through matrix order columns and at least one nonzero entry.
         !! Only without COORDINATES.
+    integer, optional, intent(in) :: restriction
+        !! AMG_RESTRICTION_TRANSPOSE (default), AMG_RESTRICTION_INDEXED, or
+        !! AMG_RESTRICTION_SCATTER. Invalid values return
+        !! LA_INVALID_INPUT_ERROR.
     real(real64), allocatable, dimension(:,:) :: modes, xyz
     real(real64) :: scale
     integer, allocatable, dimension(:,:) :: seen
     integer, allocatable, dimension(:) :: groups, keys, ids
-    integer :: n, d, i, component, j, stat, slot, ngroups, capacity
+    integer :: n, d, i, component, j, stat, slot, ngroups, capacity, mode
 
+    mode = AMG_RESTRICTION_TRANSPOSE
+    if (present(restriction)) mode = restriction
+    flag = LA_INVALID_INPUT_ERROR
+    if (.not.valid_restriction(mode)) return
     flag = validate_csr_storage(a)
     if (flag /= LA_NO_ERROR) return
     n = size(a, 1)
@@ -239,11 +281,22 @@ subroutine elasticity_amg_setup(a, preconditioner, flag, nodes, coordinates, &
     if (.not.any(modes /= 0.0d0)) return
     if (allocated(seen)) deallocate(seen)
     if (allocated(xyz)) deallocate(xyz)
-    call build_hierarchy(a, preconditioner, flag, modes, groups)
+    call build_hierarchy(a, preconditioner, flag, mode, modes, groups)
 end subroutine
 
 ! ------------------------------------------------------------------------------
-subroutine build_hierarchy(a, preconditioner, flag, candidates, nodes)
+pure logical function valid_restriction(mode) result(valid)
+    !! Check whether MODE selects a supported restriction strategy.
+    integer, intent(in) :: mode
+        !! Requested restriction strategy.
+    valid = mode == AMG_RESTRICTION_TRANSPOSE .or. &
+        mode == AMG_RESTRICTION_INDEXED .or. &
+        mode == AMG_RESTRICTION_SCATTER
+end function
+
+! ------------------------------------------------------------------------------
+subroutine build_hierarchy(a, preconditioner, flag, restriction, &
+    candidates, nodes)
     !! Construct the shared hierarchy from scalar or nodal interpolation.
     !! Reports setup failures through FLAG without initializing PRECONDITIONER.
     class(csr_matrix), intent(in) :: a
@@ -252,6 +305,8 @@ subroutine build_hierarchy(a, preconditioner, flag, candidates, nodes)
         !! Hierarchy on success; otherwise uninitialized.
     integer, intent(out) :: flag
         !! LA_NO_ERROR on success; otherwise an error status.
+    integer, intent(in) :: restriction
+        !! Valid restriction storage and application strategy.
     real(real64), allocatable, optional, intent(inout), dimension(:,:) :: &
         candidates
         !! Scratch near-nullspace modes, consumed for nodal aggregation.
@@ -322,13 +377,30 @@ subroutine build_hierarchy(a, preconditioner, flag, candidates, nodes)
         ! sides, preserving symmetry for an SPD input in exact arithmetic.
         block
             type(csr_matrix) :: ap
+            type(restriction_index) :: indexed
             call csr_matmul_checked(levels(level)%a, levels(level)%p, ap, flag)
             if (flag /= LA_NO_ERROR) return
-            call csr_transpose_checked(levels(level)%p, &
-                levels(level)%pt, flag)
-            if (flag /= LA_NO_ERROR) return
-            call csr_matmul_checked(levels(level)%pt, ap, &
-                levels(level+1)%a, flag)
+            if (restriction == AMG_RESTRICTION_TRANSPOSE) then
+                call csr_transpose_checked(levels(level)%p, &
+                    levels(level)%pt, flag)
+                if (flag /= LA_NO_ERROR) return
+                call csr_matmul_checked(levels(level)%pt, ap, &
+                    levels(level+1)%a, flag)
+            else
+                call build_restriction_index(levels(level)%p, indexed, flag)
+                if (flag /= LA_NO_ERROR) return
+                call csr_indexed_matmul_checked(levels(level)%p%values, &
+                    indexed%columns, indexed%rows, indexed%positions, &
+                    ap, levels(level+1)%a, flag)
+                if (restriction == AMG_RESTRICTION_INDEXED .and. &
+                    flag == LA_NO_ERROR) then
+                    call move_alloc(indexed%rows, levels(level)%indexed%rows)
+                    call move_alloc(indexed%columns, &
+                        levels(level)%indexed%columns)
+                    call move_alloc(indexed%positions, &
+                        levels(level)%indexed%positions)
+                end if
+            end if
             if (flag /= LA_NO_ERROR) return
         end block
     end do
@@ -357,7 +429,49 @@ subroutine build_hierarchy(a, preconditioner, flag, candidates, nodes)
     end if
     call move_alloc(levels, preconditioner%levels)
     preconditioner%nlevels = level
+    preconditioner%restriction = restriction
     preconditioner%diagonal_coarse = diagonal_coarse
+    flag = LA_NO_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine build_restriction_index(p, indexed, flag)
+    !! Transpose P's structure while retaining references to its values.
+    type(csr_matrix), intent(in) :: p
+        !! Valid interpolation matrix whose entries remain unchanged.
+    type(restriction_index), intent(out) :: indexed
+        !! Transposed row pointers, fine rows, and P-value positions.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR.
+    integer, allocatable, dimension(:) :: next
+    integer :: nc, nnz, i, j, entry, position, stat
+
+    nc = size(p, 2)
+    nnz = size(p%values)
+    flag = LA_OUT_OF_MEMORY_ERROR
+    if (nc == huge(nc)) return
+    allocate(indexed%rows(nc+1), indexed%columns(nnz), &
+        indexed%positions(nnz), next(nc), stat=stat)
+    if (stat /= 0) return
+    indexed%rows = 0
+    do entry = 1, nnz
+        j = p%column_indices(entry)
+        indexed%rows(j+1) = indexed%rows(j+1) + 1
+    end do
+    indexed%rows(1) = 1
+    do j = 2, nc+1
+        indexed%rows(j) = indexed%rows(j) + indexed%rows(j-1)
+    end do
+    next = indexed%rows(:nc)
+    do i = 1, size(p, 1)
+        do entry = p%row_indices(i), p%row_indices(i+1)-1
+            j = p%column_indices(entry)
+            position = next(j)
+            indexed%columns(position) = i
+            indexed%positions(position) = entry
+            next(j) = position+1
+        end do
+    end do
     flag = LA_NO_ERROR
 end subroutine
 
@@ -739,6 +853,15 @@ pure function amg_storage_bytes(this) result(n)
         n = n + csr_storage_bytes(this%levels(i)%a)
         n = n + csr_storage_bytes(this%levels(i)%p)
         n = n + csr_storage_bytes(this%levels(i)%pt)
+        if (allocated(this%levels(i)%indexed%rows)) &
+            n = n + size(this%levels(i)%indexed%rows,kind=int64) * &
+                (storage_size(0)/8)
+        if (allocated(this%levels(i)%indexed%columns)) &
+            n = n + size(this%levels(i)%indexed%columns,kind=int64) * &
+                (storage_size(0)/8)
+        if (allocated(this%levels(i)%indexed%positions)) &
+            n = n + size(this%levels(i)%indexed%positions,kind=int64) * &
+                (storage_size(0)/8)
         n = n + int(size(this%levels(i)%inverse_diagonal),int64) * &
             (storage_size(0.0d0)/8)
     end do
@@ -767,7 +890,8 @@ end function
 ! ------------------------------------------------------------------------------
 subroutine amg_apply(this, x, y)
     !! Apply one fixed V-cycle. Invalid dimensions, uninitialized data, or
-    !! nonfinite input terminate with ERROR STOP.
+    !! nonfinite input terminate with ERROR STOP. Scatter restriction also
+    !! terminates if its per-thread workspace cannot be allocated.
     class(amg_preconditioner), intent(in) :: this
         !! Prepared hierarchy, unchanged by the application.
     real(real64), intent(in), dimension(:) :: x
@@ -814,13 +938,116 @@ recursive subroutine vcycle(this, level, b, x)
     x = this%levels(level)%omega * this%levels(level)%inverse_diagonal * b
     call csr_apply(this%levels(level)%a, x, work)
     residual = b - work
-    call csr_apply(this%levels(level)%pt, residual, coarse_rhs)
+    select case (this%restriction)
+    case (AMG_RESTRICTION_TRANSPOSE)
+        call csr_apply(this%levels(level)%pt, residual, coarse_rhs)
+    case (AMG_RESTRICTION_INDEXED)
+        call indexed_restriction(this%levels(level), residual, coarse_rhs)
+    case (AMG_RESTRICTION_SCATTER)
+        call scatter_restriction(this%levels(level)%p, residual, coarse_rhs)
+    case default
+        error stop 'Invalid AMG restriction strategy'
+    end select
     call vcycle(this, level+1, coarse_rhs, correction)
     call csr_apply(this%levels(level)%p, correction, work)
     x = x + work
     call csr_apply(this%levels(level)%a, x, work)
     x = x + this%levels(level)%omega * &
         this%levels(level)%inverse_diagonal * (b-work)
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine indexed_restriction(level, x, y)
+    !! Apply P transpose using fine-row indices and references to P's values.
+    type(amg_level), intent(in) :: level
+        !! Level containing immutable interpolation and transpose indices.
+    real(real64), intent(in), dimension(:) :: x
+        !! Fine-level vector.
+    real(real64), intent(out), dimension(:) :: y
+        !! Coarse-level product; must not overlap X.
+    integer :: i, entry, threads
+    real(real64) :: value
+
+    threads = min(omp_get_max_threads(), omp_get_thread_limit(), &
+        max(1, size(level%indexed%positions)/parallel_nnz))
+    if (threads > 1 .and. .not.omp_in_parallel()) then
+        !$omp parallel do default(shared) private(i,entry,value) &
+        !$omp schedule(static) num_threads(threads)
+        do i = 1, size(y)
+            value = 0.0d0
+            do entry = level%indexed%rows(i), level%indexed%rows(i+1)-1
+                value = value + &
+                    level%p%values(level%indexed%positions(entry)) * &
+                    x(level%indexed%columns(entry))
+            end do
+            y(i) = value
+        end do
+        !$omp end parallel do
+    else
+        do i = 1, size(y)
+            value = 0.0d0
+            do entry = level%indexed%rows(i), level%indexed%rows(i+1)-1
+                value = value + &
+                    level%p%values(level%indexed%positions(entry)) * &
+                    x(level%indexed%columns(entry))
+            end do
+            y(i) = value
+        end do
+    end if
+end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine scatter_restriction(p, x, y)
+    !! Apply P transpose using thread-private coarse vectors when parallel.
+    !! Workspace allocation failure terminates with ERROR STOP.
+    type(csr_matrix), intent(in) :: p
+        !! Valid immutable interpolation matrix.
+    real(real64), intent(in), dimension(:) :: x
+        !! Fine-level vector.
+    real(real64), intent(out), dimension(:) :: y
+        !! Coarse-level product; must not overlap X.
+    real(real64), allocatable, dimension(:,:) :: partial
+    integer :: i, entry, j, worker, thread, threads, stat
+    real(real64) :: value
+
+    threads = min(omp_get_max_threads(), omp_get_thread_limit(), &
+        max(1, size(p%values)/parallel_nnz))
+    if (threads > 1 .and. .not.omp_in_parallel()) then
+        if (int(size(y),int64) > huge(0_int64) / int(threads,int64) / &
+            int(storage_size(0.0d0)/8,int64)) &
+            error stop 'AMG restriction workspace exceeds capacity'
+        allocate(partial(size(y),threads), source=0.0d0, stat=stat)
+        if (stat /= 0) error stop 'AMG restriction workspace allocation failed'
+        !$omp parallel default(shared) private(i,entry,j,worker,thread,value) &
+        !$omp num_threads(threads)
+        worker = omp_get_thread_num()+1
+        !$omp do schedule(static)
+        do i = 1, size(x)
+            do entry = p%row_indices(i), p%row_indices(i+1)-1
+                j = p%column_indices(entry)
+                partial(j,worker) = partial(j,worker) + p%values(entry)*x(i)
+            end do
+        end do
+        !$omp end do
+        !$omp do schedule(static)
+        do j = 1, size(y)
+            value = 0.0d0
+            do thread = 1, threads
+                value = value + partial(j,thread)
+            end do
+            y(j) = value
+        end do
+        !$omp end do
+        !$omp end parallel
+    else
+        y = 0.0d0
+        do i = 1, size(x)
+            do entry = p%row_indices(i), p%row_indices(i+1)-1
+                j = p%column_indices(entry)
+                y(j) = y(j) + p%values(entry)*x(i)
+            end do
+        end do
+    end if
 end subroutine
 
 ! ------------------------------------------------------------------------------

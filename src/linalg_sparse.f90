@@ -38,6 +38,7 @@ module linalg_sparse
     public :: create_csr_matrix
     public :: matmul
     public :: csr_matmul_checked
+    public :: csr_indexed_matmul_checked
     public :: operator(+)
     public :: operator(-)
     public :: operator(*)
@@ -539,6 +540,37 @@ pure subroutine csr_matmul_checked(a, b, product, flag)
     call csr_product_arrays(m, k, n, a%values, a%column_indices, &
         a%row_indices, b%values, b%column_indices, b%row_indices, &
         product%values, product%column_indices, product%row_indices, flag)
+    if (flag == LA_NO_ERROR) product%n = n
+end subroutine
+
+! ------------------------------------------------------------------------------
+pure subroutine csr_indexed_matmul_checked(values, columns, rows, &
+    value_indices, b, product, flag)
+    !! Multiply a CSR matrix whose values are referenced by VALUE_INDICES.
+    !! All input arrays must describe valid compatible CSR storage, and
+    !! PRODUCT must not alias an input. Failure leaves PRODUCT uninitialized.
+    real(real64), intent(in), dimension(:) :: values
+        !! Value pool for the left operand.
+    integer, intent(in), dimension(:) :: columns
+        !! Column indices of the left operand.
+    integer, intent(in), dimension(:) :: rows
+        !! One-based row pointers of the left operand.
+    integer, intent(in), dimension(:) :: value_indices
+        !! Index into VALUES for each entry of the left operand.
+    class(csr_matrix), intent(in) :: b
+        !! Right operand, with compatible dimensions.
+    type(csr_matrix), intent(out) :: product
+        !! Product owning its CSR arrays on success.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR for allocation or capacity.
+    integer :: m, n, k
+
+    m = size(rows)-1
+    k = size(b, 1)
+    n = size(b, 2)
+    call csr_product_arrays(m, k, n, values, columns, rows, b%values, &
+        b%column_indices, b%row_indices, product%values, &
+        product%column_indices, product%row_indices, flag, value_indices)
     if (flag == LA_NO_ERROR) product%n = n
 end subroutine
 

@@ -28,8 +28,10 @@ $env:OMP_NUM_THREADS = '4'
 .\build\gfortran-release-static\benchmarks\gmres\linalg_elasticity_benchmark.exe 56 amg
 ```
 
-The executable accepts `amg`, `ilut`, or `chol`. AMG uses rigid-body candidates
-constructed from the node coordinates. ILUT uses a `1e-3` drop tolerance.
+The executable accepts `amg`, `amg-indexed`, `amg-scatter`, `ilut`, or
+`chol`. The AMG methods respectively select a stored transpose, an indexed
+transpose, or scatter restriction. All use rigid-body candidates constructed
+from the node coordinates. ILUT uses a `1e-3` drop tolerance.
 Both iterative methods use restarted GMRES with restart 30, a 300-product
 budget, and relative tolerance `1e-8`. Cholesky uses nested dissection and the
 library's default one refinement step. Setup timings include ILUT factor
@@ -60,6 +62,8 @@ are sampled and may miss brief excursions. Run on a machine with sufficient
 headroom, and choose lower limits when sharing it. Output files are not
 overwritten. Set the runtime library path before running; the runner fixes
 OpenMP dynamic teams off and limits OpenBLAS/MKL to one thread.
+To compare the three restriction strategies, pass
+`-Methods amg,amg-indexed,amg-scatter` to the runner.
 
 The direct factorization and AMG hierarchy can require substantially more
 memory than the input matrix. Their scalability, the relative method timings,
@@ -85,8 +89,10 @@ on the shared machine was not controlled.
 | 985,527 | 4 | 40.552 | 24.594 | 4,087.9 |
 | 985,527 | 8 | 40.529 | 24.598 | 4,088.3 |
 
-These ILUT solves took 49 and 62 matrix applications, respectively; their
-true relative residuals were `7.27e-9` and `7.76e-9`. The larger case was
+These original runs used the stored-transpose AMG implementation, before the
+restriction prototypes below. The ILUT solves took 49 and 62 matrix
+applications, respectively; their true relative residuals were `7.27e-9`
+and `7.76e-9`. The larger case was
 within 9 MiB of the process limit. Neither the elasticity AMG nor the direct
 solver completed setup at either size or any thread count: AMG returned status
 105 during hierarchy construction; Cholesky returned status 105 during
@@ -124,6 +130,64 @@ conservative checks but still returned status 105 under the 4096 MiB process
 limit, with peak commits of 4,052.9 and 3,986.1 MiB. Status 105 does not
 distinguish a failed allocation from an actual CSR index-capacity limit; the
 peak alone does not establish which occurred. Neither case reached a solve.
+
+### Restriction strategy prototypes
+
+The following single runs compare the default stored transpose with the
+experimental indexed and scatter restrictions on the same machine and with
+the same process limits as above. The problem has 98,304 DOFs. Peak commit
+is for the whole process; setup and solve times exclude matrix assembly.
+Other activity on the shared machine was not controlled.
+
+| Restriction | Threads | Setup (s) | Solve (s) | Peak commit (MiB) |
+|---|---:|---:|---:|---:|
+| Transpose | 1 | 12.210 | 1.587 | 679.0 |
+| Transpose | 2 | 12.987 | 1.213 | 679.0 |
+| Transpose | 4 | 12.236 | 1.105 | 679.0 |
+| Transpose | 8 | 12.410 | 1.112 | 679.4 |
+| Indexed | 1 | 12.879 | 2.083 | 647.3 |
+| Indexed | 2 | 12.548 | 1.408 | 647.4 |
+| Indexed | 4 | 13.230 | 1.323 | 647.6 |
+| Indexed | 8 | 13.409 | 1.222 | 647.5 |
+| Scatter | 1 | 12.968 | 1.622 | 614.4 |
+| Scatter | 2 | 12.468 | 1.231 | 614.5 |
+| Scatter | 4 | 12.491 | 1.126 | 614.6 |
+| Scatter | 8 | 13.043 | 1.109 | 615.4 |
+
+Persistent hierarchy array payloads were 483.4, 448.6, and 378.9 MiB,
+respectively, excluding temporary and per-application workspace. All runs
+used 25 matrix applications and had a true relative residual of `6.83e-9`.
+These single observations are not general performance guarantees.
+
+For 526,848 DOFs, the same comparison produced:
+
+| Restriction | Threads | Setup (s) | Solve (s) | Peak commit (MiB) | Result |
+|---|---:|---:|---:|---:|---|
+| Transpose | 1 | - | - | 4,052.8 | Setup status 105 |
+| Transpose | 2 | - | - | 4,052.8 | Setup status 105 |
+| Transpose | 4 | - | - | 4,052.9 | Setup status 105 |
+| Transpose | 8 | - | - | 4,053.1 | Setup status 105 |
+| Indexed | 1 | 122.093 | 17.405 | 4,004.1 | Success |
+| Indexed | 2 | 121.311 | 11.780 | 4,004.2 | Success |
+| Indexed | 4 | 120.085 | 10.506 | 4,004.3 | Success |
+| Indexed | 8 | 120.044 | 9.946 | 4,004.5 | Success |
+| Scatter | 1 | 119.957 | 12.653 | 3,820.9 | Success |
+| Scatter | 2 | 120.091 | 8.867 | 3,820.9 | Success |
+| Scatter | 4 | 119.705 | 8.688 | 3,821.0 | Success |
+| Scatter | 8 | 119.143 | 8.580 | 3,821.1 | Success |
+
+The indexed and scatter hierarchies contained 2,823.1 and 2,393.7 MiB of
+persistent arrays, respectively. All successful runs used 31 matrix
+applications and had a true relative residual of `9.22e-9`. The failed
+transpose runs did not reach the same setup phase as the successful runs, so
+their peaks are not a direct measure of memory savings.
+
+At 985,527 DOFs, all three strategies returned status 105 during setup at
+every thread count. Status 105 includes allocation failures and CSR
+index-capacity exhaustion; these runs did not establish the precise cause.
+A peak below the 4096 MiB process limit does not rule out a rejected larger
+allocation. These are single runs on a shared machine, not performance
+guarantees.
 
 ## 3D finite-element AMG benchmark
 

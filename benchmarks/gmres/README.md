@@ -8,7 +8,7 @@ stiffness matrix of an isotropic, fully clamped cube using unit-sized Q1
 hexahedral elements and 2-by-2-by-2 Gauss integration. Young's modulus is 1
 and Poisson's ratio is 0.3. All three displacement components are eliminated
 on the exterior faces. An interior grid of width `g` has `3*g**3` free DOFs:
-`g=56` gives 526,848 and `g=69` gives 985,527.
+`g=44` gives 255,552, `g=56` gives 526,848, and `g=69` gives 985,527.
 
 The right-hand side is `A*x_exact`, with a smooth, nonzero manufactured
 displacement field. Each successful solve is independently checked against
@@ -49,10 +49,10 @@ limit before execution and records peak committed memory. For example:
     -OutputDirectory C:\benchmark-results\elasticity
 ```
 
-The default sweep tests grids 56 and 69, all three methods, and 1, 2, 4, and 8
-OpenMP threads. It uses a 600-second per-process time limit, a 4096 MiB
-committed-memory limit, and a 1536 MiB available-physical-memory reserve. The
-limits include assembly and can be changed through `MaxSeconds`,
+The default sweep tests grids 44, 56, and 69, the three solver methods, and
+1, 2, 4, and 8 OpenMP threads. It uses a 600-second per-process time limit,
+a 4096 MiB committed-memory limit, and a 1536 MiB available-physical-memory
+reserve. The limits include assembly and can be changed through `MaxSeconds`,
 `MaxPrivateMiB`, and `MinFreeMiB`. A case stopped by a limit is reported as
 such, not as a successful solve. The job object may cause an allocation to fail
 before the process reaches the cap. The time and available-memory safeguards
@@ -62,6 +62,8 @@ overwritten. Set the runtime library path before running; the runner fixes
 OpenMP dynamic teams off and limits OpenBLAS/MKL to one thread.
 To compare the three restriction strategies, pass
 `-Methods amg,amg-indexed,amg-scatter` to the runner.
+Use `-MaxPrivateMiB 6144` to raise the process limit to 6 GiB when the machine
+has sufficient headroom.
 
 The direct factorization and AMG hierarchy can require substantially more
 memory than the input matrix. Their scalability, the relative method timings,
@@ -186,6 +188,48 @@ index-capacity exhaustion; these runs did not establish the precise cause.
 A peak below the 4096 MiB process limit does not rule out a rejected larger
 allocation. These are single runs on a shared machine, not performance
 guarantees.
+
+### Six-GiB elasticity sweep
+
+The following single runs use the same machine and workload described above,
+with a 6144 MiB process commit limit, a 600-second per-case time limit, and
+a 1536 MiB sampled free-memory reserve. Setup and peak are for one thread;
+solve times are shown for each requested thread count. Setup and solve times
+exclude matrix assembly and GMRES operator construction. Peak commit covers
+the entire process, including setup and solve.
+
+| DOFs | Method | Setup 1t (s) | Peak 1t (MiB) | Solve 1t (s) | Solve 2t (s) | Solve 4t (s) | Solve 8t (s) |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 255,552 | AMG transpose | 45.967 | 1,928.1 | 5.168 | 3.695 | 3.494 | 3.118 |
+| 255,552 | AMG indexed | 45.237 | 1,841.5 | 6.677 | 4.769 | 4.298 | 4.000 |
+| 255,552 | AMG scatter | 47.392 | 1,754.3 | 5.439 | 3.823 | 3.562 | 3.497 |
+| 255,552 | ILUT | 10.059 | 1,046.3 | 3.802 | 3.680 | 3.722 | 3.603 |
+| 255,552 | Cholesky | - | 3,262.0 | - | - | - | - |
+| 526,848 | AMG transpose | 116.986 | 4,188.3 | 12.737 | 9.163 | 7.990 | 8.464 |
+| 526,848 | AMG indexed | 118.824 | 4,004.1 | 17.109 | 11.838 | 10.528 | 9.922 |
+| 526,848 | AMG scatter | 119.255 | 3,821.0 | 12.565 | 8.815 | 9.346 | 8.586 |
+| 526,848 | ILUT | 21.322 | 2,173.5 | 10.111 | 9.765 | 9.846 | 9.661 |
+| 526,848 | Cholesky | - | 1,322.2 | - | - | - | - |
+| 985,527 | AMG transpose | - | 5,978.9 | - | - | - | - |
+| 985,527 | AMG indexed | - | 6,058.8 | - | - | - | - |
+| 985,527 | AMG scatter | - | 5,803.9 | - | - | - | - |
+| 985,527 | ILUT | 40.325 | 4,087.9 | 25.654 | 24.589 | 24.553 | 24.324 |
+| 985,527 | Cholesky | - | 2,491.4 | - | - | - | - |
+
+Cholesky returned status 105 during factorization at 255,552 DOFs and during
+symbolic analysis at both larger sizes, at every thread count. At 985,527
+DOFs, each AMG strategy returned status 105 during setup at every thread
+count. These failures did not reach a solve; failed-run peaks are not
+directly comparable with successful-run peaks. Status 105 includes allocation
+and index-capacity failures and does not by itself identify the cause. The
+job limit can reject an allocation even when the reported peak is below the
+cap.
+
+The successful AMG runs used 28 and 31 matrix applications at the two smaller
+sizes, respectively; ILUT used 40, 49, and 62 at the three sizes. All
+successful solves passed the `1e-8` true relative residual check. No runs were
+stopped by the time or sampled memory-reserve safeguards. These single runs on
+a shared machine are not general performance guarantees.
 
 ## 3D finite-element AMG benchmark
 

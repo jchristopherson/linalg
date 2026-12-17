@@ -12,7 +12,8 @@ Absolute path to the release benchmark executable.
 .PARAMETER OutputDirectory
 Directory for the per-case output and results.csv. Existing results are rejected.
 .PARAMETER Grids
-Interior nodes per dimension; 56 and 69 yield 526848 and 985527 DOFs.
+Interior nodes per dimension; 44, 56, and 69 yield 255552, 526848, and
+985527 DOFs, respectively.
 .PARAMETER Methods
 Selected methods: amg, amg-indexed, amg-scatter, ilut, and chol.
 .PARAMETER Threads
@@ -27,7 +28,7 @@ Minimum available physical memory, in MiB.
 param(
     [Parameter(Mandatory = $true)][string]$Executable,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
-    [int[]]$Grids = @(56, 69),
+    [int[]]$Grids = @(44, 56, 69),
     [ValidateSet('amg', 'amg-indexed', 'amg-scatter', 'ilut', 'chol')]
     [string[]]$Methods = @('amg', 'ilut', 'chol'),
     [int[]]$Threads = @(1, 2, 4, 8),

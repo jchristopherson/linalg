@@ -88,7 +88,7 @@
           <li id="statements"><i class="fa fa-list-ol"></i>
             <a data-toggle="tooltip"
                data-placement="bottom" data-html="true"
-               title="<p> 9.1% of total for derived types.</p>Including implementation: 301 statements, 12.5% of total for derived types.">23 statements</a>
+               title="<p> 8.3% of total for derived types.</p>Including implementation: 306 statements, 12.5% of total for derived types.">23 statements</a>
           </li>
 
             <li id="source-file">
@@ -147,7 +147,7 @@
             <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-get_diagnostics">get_diagnostics</a>
             <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-is_analyzed">is_analyzed</a>
             <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-is_factored~7">is_factored</a>
-            <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-solve~9">solve</a>
+            <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-solve~10">solve</a>
         </div>
       </div>
     </div>
@@ -197,7 +197,7 @@
             <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-get_diagnostics">get_diagnostics</a>
             <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-is_analyzed">is_analyzed</a>
             <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-is_factored~7">is_factored</a>
-            <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-solve~9">solve</a>
+            <a class="list-group-item" href="../type/sparse_direct_solver.html#boundprocedure-solve~10">solve</a>
         </div>
       </div>
     </div>
@@ -219,7 +219,7 @@
     <ul class="list-group">
         <li class="list-group-item">
                   <h3>
-    private  subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, refinement_steps, matrix_type, permutation)  
+    private  subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, refinement_steps, matrix_type, permutation, symmetry_tolerance)  
 </h3>
   <p>Analyze a CSR pattern and cache a symmetric permutation. The optional
 RCM and nested dissection are heuristics, not fill or memory guarantees.
@@ -361,6 +361,24 @@ for Cholesky index capacity or checked symbolic allocation.</p>
 must have matrix-order entries and cannot be combined with ORDERING.</p>
             </td>
         </tr>
+        <tr>
+            <td>
+              <span class="anchor" ></span>
+              real(kind=real64),
+            </td>
+<td>intent(in),</td>
+              <td>optional</td>            <td>
+              
+            </td>
+            <td>::</td>
+            <td><strong>symmetry_tolerance</strong></td>
+            <td>
+                <p>Largest accepted difference between mirrored entries of an SPD
+matrix, relative to its largest entry; finite and nonnegative. By
+default each pair must match to about 100 machine epsilons of its
+own size. Kept for later factorizations; not valid for 'general'.</p>
+            </td>
+        </tr>
     </tbody>
   </table>
 
@@ -451,8 +469,8 @@ allocation, or numerical error.</p>
             <td>::</td>
             <td><strong>compact_workspace</strong></td>
             <td>
-                <p>For parallel Cholesky, omit predecessor-column storage at the
-expense of binary searches. Defaults to false; ignored for LU.</p>
+                <p>Accepted for compatibility and ignored. The factorization no longer
+needs the workspace that this option reduced.</p>
             </td>
         </tr>
     </tbody>
@@ -471,7 +489,8 @@ expense of binary searches. Defaults to false; ignored for LU.</p>
                   <h3>
     private pure function direct_factor_nonzeros(this) result(nnz)  
 </h3>
-  <p>Count stored L entries for Cholesky, or L and U entries for LU.</p>
+  <p>Count L entries for Cholesky, or L and U entries for LU. Padding in the
+dense Cholesky panels is not counted.</p>
 
   <h4>Arguments</h4>
       <table class="table table-striped varlist">
@@ -660,7 +679,7 @@ expense of binary searches. Defaults to false; ignored for LU.</p>
   </div>
 
             <div class="panel panel-default">
-    <div class="panel-heading codesum"><span class="anchor" id="boundprocedure-solve~9"></span><h3>procedure, public :: <strong>solve</strong>  => direct_solve         
+    <div class="panel-heading codesum"><span class="anchor" id="boundprocedure-solve~10"></span><h3>procedure, public :: <strong>solve</strong>  => direct_solve         
     </h3></div>
     <ul class="list-group">
         <li class="list-group-item">
@@ -739,7 +758,8 @@ On failure X is filled with NaNs and FLAG is nonzero.</p>
             <td><strong>flag</strong></td>
             <td>
                 <p>LA_NO_ERROR, an initialization/dimension/input error, or
-LA_INVALID_OPERATION_ERROR for nonfinite numerical results.</p>
+LA_INVALID_OPERATION_ERROR for nonfinite numerical results, or
+LA_OUT_OF_MEMORY_ERROR.</p>
             </td>
         </tr>
     </tbody>
@@ -768,7 +788,7 @@ LA_INVALID_OPERATION_ERROR for nonfinite numerical results.</p>
           <p class="text-right">
             Documentation generated by 
             <a href="https://github.com/Fortran-FOSS-Programmers/ford">FORD</a>
- on 2026-12-17 15:47            </p>
+ on 2026-12-22 18:00            </p>
         </div>
       </div>
       <br>

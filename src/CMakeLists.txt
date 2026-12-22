@@ -110,6 +110,12 @@ set(LINALG_SOURCES
     ${dir}/krylov/linalg_gmres.f90
 )
 list(APPEND LINALG_SOURCES ${QRUPDATE_SOURCES})
+if(LINALG_BLAS_IS_MKL)
+    list(APPEND LINALG_SOURCES
+        ${dir}/../optional/linalg_blas_threads_mkl.f90)
+else()
+    list(APPEND LINALG_SOURCES ${dir}/kernels/linalg_blas_threads.f90)
+endif()
 if(LINALG_ENABLE_MKL_PARDISO)
     list(APPEND LINALG_SOURCES
         ${CMAKE_CURRENT_SOURCE_DIR}/../optional/linalg_pardiso.f90)

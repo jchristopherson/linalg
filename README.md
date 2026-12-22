@@ -259,10 +259,14 @@ named `sparse_lu_factorization` remains the ILUT-GMRES iterative solver.
 Cholesky is **supernodal**: columns with similar structure are stored and
 factored as dense blocks using level-3 BLAS, so its speed depends on the BLAS
 library. An optimized library such as OpenBLAS or oneMKL is strongly
-recommended. LU remains a scalar algorithm and is much slower on large
-problems. Fill and peak memory can be very large for 3D problems with either
-method. A good ordering matters as much as the kernel, so measure factor
-nonzeros and total memory for the application.
+recommended. The parallel factorization runs its own threads and keeps oneMKL
+serial within them; the CMake build detects oneMKL automatically. With an FPM
+build linked to oneMKL and gfortran, set `MKL_NUM_THREADS=1` instead, because
+each factorization can otherwise leave threads and memory behind. LU remains a
+scalar algorithm and is much slower on large problems. Fill and peak memory can
+be very large for 3D problems with either method. A good ordering matters as
+much as the kernel, so measure factor nonzeros and total memory for the
+application.
 
 `"mlnd"` spends more time on analysis to find smaller separators than
 `"nd"`. For matrices with several unknowns per mesh node, also pass the node

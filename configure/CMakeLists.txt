@@ -117,6 +117,26 @@ endif()
 # Both the system package and arpack-ng itself export this target name
 set(ARPACK_LIBRARIES arpack)
 
+# oneMKL cannot see the thread teams of another OpenMP runtime, so LINALG must
+# limit oneMKL's threads itself inside its own teams.
+set(LINALG_BLAS_IS_MKL FALSE)
+if(LINALG_ENABLE_MKL_PARDISO)
+  set(LINALG_BLAS_IS_MKL TRUE)
+elseif(NOT BUILD_LAPACK_BLAS)
+  include(CheckFunctionExists)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_LINK_OPTIONS ${BLAS_LINKER_FLAGS})
+  set(CMAKE_REQUIRED_LIBRARIES ${BLAS_LIBRARIES})
+  check_function_exists(MKL_Set_Num_Threads_Local LINALG_HAVE_MKL_THREADS)
+  cmake_pop_check_state()
+  if(LINALG_HAVE_MKL_THREADS)
+    set(LINALG_BLAS_IS_MKL TRUE)
+  endif()
+endif()
+message(STATUS "LINALG uses oneMKL for BLAS: ${LINALG_BLAS_IS_MKL}")
+
+set(LINALG_BLAS_IS_MKL "${LINALG_BLAS_IS_MKL}" PARENT_SCOPE)
 set(BLAS_LIBRARIES "${BLAS_LIBRARIES}" PARENT_SCOPE)
 set(LAPACK_LIBRARIES "${LAPACK_LIBRARIES}" PARENT_SCOPE)
 set(ARPACK_LIBRARIES "${ARPACK_LIBRARIES}" PARENT_SCOPE)

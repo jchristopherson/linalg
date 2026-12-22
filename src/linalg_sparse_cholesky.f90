@@ -19,6 +19,7 @@ module linalg_sparse_cholesky
     use ieee_arithmetic, only : ieee_is_finite
     use blas, only : DGEMM, DGEMV, DSYRK, DTRSM, DTRSV
     use lapack, only : DPOTRF
+    use linalg_blas_threads, only : limit_blas_threads, restore_blas_threads
     use linalg_errors, only : LA_NO_ERROR, LA_OUT_OF_MEMORY_ERROR, &
         LA_POSITIVE_DEFINITE_ERROR
     implicit none
@@ -619,6 +620,7 @@ subroutine cholesky_factor(row_ptr, columns, values, factors, threads, &
     integer, allocatable, dimension(:,:) :: map
     real(real64), allocatable, dimension(:,:) :: buffer
     integer :: groups, g, h, i, k, count, team, stat, failed, status, tid
+    integer :: blas_threads
     integer(int64) :: q
 
     parallel = .false.
@@ -661,8 +663,10 @@ subroutine cholesky_factor(row_ptr, columns, values, factors, threads, &
     failed = 0
     ! GROUP(G) stands for all values of group G in the dependencies. Tasks that
     ! write a group run in creation order, and a task that reads a group waits
-    ! until that group has been factored.
-    !$omp parallel default(shared) num_threads(team)
+    ! until that group has been factored. The tasks provide the parallelism, so
+    ! BLAS must not start further threads from within them.
+    !$omp parallel default(shared) num_threads(team) private(blas_threads)
+    blas_threads = limit_blas_threads()
     !$omp single private(g,h,i,k,count,q)
     do g = 1, groups
         count = 0
@@ -719,6 +723,7 @@ subroutine cholesky_factor(row_ptr, columns, values, factors, threads, &
         !$omp end task
     end do
     !$omp end single
+    call restore_blas_threads(blas_threads)
     !$omp end parallel
     flag = LA_NO_ERROR
     if (failed /= 0) flag = LA_POSITIVE_DEFINITE_ERROR

@@ -81,6 +81,28 @@ The direct factorization and AMG hierarchy can require substantially more
 memory than the input matrix. Their scalability, the relative method timings,
 and any benefit from additional threads must be measured for each workload.
 
+### Supernodal Cholesky
+
+These single runs on the Windows i7-4790K machine described below compare the
+native Cholesky factorization before and after it became supernodal. Both used
+GNU Fortran 15.2, `-O3`, `mkl_rt` with `MKL_NUM_THREADS=1`, and four OpenMP
+threads, with no memory cap. Fill is unchanged.
+
+| DOFs | Ordering | L entries | Scalar factor (s) | Supernodal factor (s) |
+|---:|---|---:|---:|---:|
+| 24,000 | Graph ND | 22,494,863 | 24.4 | 0.53 |
+| 24,000 | Geometric ND | 11,363,217 | 5.6 | 0.19 |
+| 65,856 | Graph ND | 101,826,949 | 206 | 4.1 |
+| 65,856 | Geometric ND | 48,047,379 | 43 | 1.0 |
+| 255,552 | Geometric ND | 327,152,139 | Over 600 | 13.6 |
+
+The scalar 255,552-DOF result is the capped run reported under
+[Cholesky ordering and workspace investigation](#cholesky-ordering-and-workspace-investigation).
+All supernodal runs passed the residual check. Later sections that describe
+Cholesky results were measured with the scalar algorithm; their fill counts
+still apply, but their factor times, workspace, and pointer-capacity limits do
+not.
+
 ### oneMKL PARDISO comparison
 
 These are single runs on the same shared Windows machine described below,
@@ -371,7 +393,7 @@ The same executable also accepts `chol` or `lu`, followed by `natural`,
 It reports analysis, factorization, and solve-with-refinement times, factor
 nonzeros, true residual, and solution error. Cholesky counts only L; LU counts
 L and U including the unit L diagonal. Analysis builds the Cholesky symbolic
-pattern, while LU discovers numerical fill during factorization. These scalar
+pattern, while LU discovers numerical fill during factorization. Both
 algorithms can consume far more memory than the input matrix on 3D grids:
 start small and inspect factor fill before increasing the grid. In particular,
 do not assume that the 81-grid iterative benchmark fits for direct solves.
@@ -379,16 +401,14 @@ The benchmark does not measure peak memory.
 For example, one 20-grid run (8,000 equations, 149,512 input entries) with
 RCM produced 4,842,560 Cholesky L entries and 9,685,120 LU entries. This
 illustrates fill for this particular matrix, not a general memory estimate.
-Cholesky may use OpenMP for sufficiently wide, costly elimination-tree levels;
-it falls back to serial factorization when insufficient work can run in
-parallel. The additional parallel workspace includes two integer arrays for
-off-diagonal factor entries and a real work vector per thread. LU remains
-serial. The `nd` ordering uses breadth-first graph separators, which need not
+Cholesky factors groups of dense column blocks as OpenMP tasks and falls back
+to serial factorization when there is too little work. LU remains serial. The `nd` ordering uses breadth-first graph separators, which need not
 be optimal for fill or concurrency.
 
 On one shared Windows machine with gfortran 16.1 Release, one OpenBLAS thread,
 `OMP_DYNAMIC=FALSE`, `OMP_THREAD_LIMIT=4`, and `OMP_MAX_ACTIVE_LEVELS=1`,
-the 20-grid Cholesky example gave:
+the 20-grid example gave the following with the scalar Cholesky algorithm used
+before version 4.2:
 
 | Ordering | OpenMP threads | Factor (s) | Factor nnz | True relative residual |
 | --- | ---: | ---: | ---: | ---: |

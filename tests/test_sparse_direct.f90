@@ -341,6 +341,9 @@ program test_sparse_direct
             error stop 'Grid ND solution is inaccurate'
     end do
 
+    call test_grid_3d()
+    call test_symmetry_tolerance()
+
     dense(1,2) = dense(1,2)+1.0d0
     altered = dense_to_csr(dense)
     call solver%analyze(altered, flag, matrix_type='positive_definite')
@@ -400,6 +403,94 @@ program test_sparse_direct
         error stop 'Invalid ordering was accepted'
     print *, 'Sparse direct solver tests passed.'
 contains
+    subroutine test_grid_3d()
+        !! Factor a 3D grid whose natural-order separators span several panels.
+        integer, parameter :: m = 14, order = m**3
+        type(csr_matrix) :: grid
+        type(sparse_direct_solver) :: grid_solver
+        character(len=7), parameter :: orderings(2) = ['natural', 'nd     ']
+        real(real64) :: b(order), y(order), saved
+        integer :: k, q, step, axis, coordinate, threads, last, status
+        grid = create_empty_csr_matrix(order,order,7*order-6*m*m)
+        q = 1
+        do k = 1, order
+            grid%row_indices(k) = q
+            do axis = -3, 3
+                step = 0
+                if (axis /= 0) then
+                    step = m**(abs(axis)-1)
+                    coordinate = mod((k-1)/step,m)
+                    if (axis < 0 .and. coordinate == 0) cycle
+                    if (axis > 0 .and. coordinate == m-1) cycle
+                end if
+                grid%column_indices(q) = k+sign(step,axis)
+                grid%values(q) = -1.0d0
+                if (axis == 0) then
+                    grid%values(q) = 6.5d0
+                    last = q
+                end if
+                q = q+1
+            end do
+            b(k) = sum(grid%values(grid%row_indices(k):q-1))
+        end do
+        grid%row_indices(order+1) = q
+        do k = 1, 2
+            call grid_solver%analyze(grid, status, &
+                ordering=trim(orderings(k)), refinement_steps=0, &
+                matrix_type='positive_definite')
+            if (status /= LA_NO_ERROR) error stop '3D grid analysis failed'
+            do threads = 1, max_threads
+                call omp_set_num_threads(threads)
+                call grid_solver%factor(grid, status)
+                if (status /= LA_NO_ERROR) error stop '3D grid factor failed'
+                call grid_solver%solve(b, y, status)
+                if (status /= LA_NO_ERROR .or. &
+                    maxval(abs(y-1.0d0)) > 1.0d-11) &
+                    error stop '3D grid solution is inaccurate'
+            end do
+            saved = grid%values(last)
+            grid%values(last) = -1.0d0
+            call grid_solver%factor(grid, status)
+            if (status /= LA_POSITIVE_DEFINITE_ERROR .or. &
+                grid_solver%is_factored()) &
+                error stop 'Indefinite 3D grid was accepted'
+            grid%values(last) = saved
+        end do
+    end subroutine
+
+    subroutine test_symmetry_tolerance()
+        !! Accept small asymmetry only when the caller allows it.
+        type(csr_matrix) :: m
+        type(sparse_direct_solver) :: tolerant
+        real(real64) :: b(2), y(2)
+        integer :: status
+        m = dense_to_csr(reshape([4.0d0,1.0d-13,2.0d-13,4.0d0], [2,2]))
+        b = 4.0d0
+        call tolerant%analyze(m, status, matrix_type='positive_definite')
+        if (status /= LA_MATRIX_FORMAT_ERROR) &
+            error stop 'Asymmetry was accepted by default'
+        call tolerant%analyze(m, status, matrix_type='positive_definite', &
+            symmetry_tolerance=1.0d-12)
+        if (status /= LA_NO_ERROR) error stop 'Allowed asymmetry was rejected'
+        call tolerant%factor(m, status)
+        if (status /= LA_NO_ERROR) error stop 'Tolerance was not kept'
+        call tolerant%solve(b, y, status)
+        if (status /= LA_NO_ERROR .or. maxval(abs(y-1.0d0)) > 1.0d-12) &
+            error stop 'Tolerant solution is inaccurate'
+        where (m%column_indices == 2 .and. m%values < 1.0d0) &
+            m%values = 1.0d-6
+        call tolerant%factor(m, status)
+        if (status /= LA_MATRIX_FORMAT_ERROR) &
+            error stop 'Asymmetry above the tolerance was accepted'
+        call tolerant%analyze(m, status, symmetry_tolerance=1.0d-12)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'LU accepted a symmetry tolerance'
+        call tolerant%analyze(m, status, matrix_type='positive_definite', &
+            symmetry_tolerance=-1.0d0)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'Negative symmetry tolerance was accepted'
+    end subroutine
+
     subroutine grid_entry(column, value)
         !! Append one grid coefficient to the current CSR row.
         integer, intent(in) :: column

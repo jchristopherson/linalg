@@ -11,7 +11,8 @@ program test_pardiso
     use linalg_iterative_solvers, only : csr_operator
     use linalg_errors, only : LA_NO_ERROR, LA_INVALID_INPUT_ERROR, &
         LA_NOT_INITIALIZED_ERROR, LA_MATRIX_FORMAT_ERROR, &
-        LA_POSITIVE_DEFINITE_ERROR, LA_SINGULAR_MATRIX_ERROR
+        LA_POSITIVE_DEFINITE_ERROR, LA_SINGULAR_MATRIX_ERROR, &
+        LA_INVALID_OPERATION_ERROR
     implicit none
     type(csr_matrix) :: a, altered
     type(pardiso_solver) :: solver, alias
@@ -158,4 +159,101 @@ program test_pardiso
         alias = handles(1)
     end block
     if (alias%is_analyzed()) error stop 'Array handle was not finalized'
+    call test_options()
+    call test_symmetry_tolerance()
+contains
+    subroutine test_options()
+        !! Check that numerical options reach PARDISO and report its inertia.
+        type(csr_matrix) :: m
+        type(pardiso_solver) :: s
+        real(real64) :: full(4,4), y(4)
+        integer :: status, positive, negative, perturbed
+        ! Two [0 1; 1 0] blocks have eigenvalues -1 and 1 and need more than
+        ! diagonal pivots. The zero diagonals must be stored.
+        full = 0.0d0
+        do i = 1, 4
+            full(i,i) = 5.0d0
+        end do
+        full(1,2) = 1.0d0
+        full(2,1) = 1.0d0
+        full(3,4) = 1.0d0
+        full(4,3) = 1.0d0
+        m = dense_to_csr(full)
+        where (m%values > 2.0d0) m%values = 0.0d0
+
+        call s%analyze(m, status, matrix_type='symmetric_indefinite', &
+            pivoting='diagonal')
+        if (status /= LA_NO_ERROR) error stop 'Diagonal analysis failed'
+        call s%eigenvalue_counts(positive, negative, status)
+        if (status /= LA_NOT_INITIALIZED_ERROR) &
+            error stop 'Eigenvalues were counted without factors'
+        call s%factor(m, status)
+        call s%eigenvalue_counts(positive, negative, status, perturbed)
+        if (status /= LA_NO_ERROR .or. perturbed == 0) &
+            error stop 'Diagonal pivoting was not selected'
+
+        call s%analyze(m, status, matrix_type='symmetric_indefinite', &
+            scaling=.true., matching=.true., pivoting='bunch_kaufman', &
+            pivot_perturbation=10)
+        if (status /= LA_NO_ERROR) error stop 'Matching analysis failed'
+        call s%factor(m, status)
+        if (status /= LA_NO_ERROR) error stop 'Matching factor failed'
+        call s%solve([2.0d0,1.0d0,4.0d0,3.0d0], y, status)
+        if (status /= LA_NO_ERROR .or. &
+            maxval(abs(y-[1.0d0,2.0d0,3.0d0,4.0d0])) > 1.0d-12) &
+            error stop 'Matching solution is inaccurate'
+        call s%eigenvalue_counts(positive, negative, status, perturbed)
+        if (status /= LA_NO_ERROR .or. positive /= 2 .or. negative /= 2 &
+            .or. perturbed /= 0) error stop 'Wrong eigenvalue counts'
+
+        call s%analyze(m, status, scaling=.false., matching=.true.)
+        if (status /= LA_NO_ERROR) error stop 'General options were rejected'
+        call s%factor(m, status)
+        if (status /= LA_NO_ERROR) error stop 'General option factor failed'
+        call s%eigenvalue_counts(positive, negative, status)
+        if (status /= LA_INVALID_OPERATION_ERROR) &
+            error stop 'Eigenvalues were counted for a general matrix'
+
+        call s%analyze(m, status, pivoting='bunch_kaufman')
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'General matrix accepted symmetric pivoting'
+        call s%analyze(m, status, matrix_type='positive_definite', &
+            scaling=.true.)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'SPD matrix accepted scaling'
+        call s%analyze(m, status, matrix_type='symmetric_indefinite', &
+            pivoting='invalid')
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'Invalid pivoting was accepted'
+        call s%analyze(m, status, pivot_perturbation=-1)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'Negative pivot perturbation was accepted'
+    end subroutine
+
+    subroutine test_symmetry_tolerance()
+        !! Accept and average small asymmetry only when the caller allows it.
+        type(csr_matrix) :: m
+        type(pardiso_solver) :: s
+        real(real64) :: y(2)
+        integer :: status
+        m = dense_to_csr(reshape([4.0d0,1.0d0,1.002d0,4.0d0], [2,2]))
+        call s%analyze(m, status, matrix_type='positive_definite')
+        if (status /= LA_MATRIX_FORMAT_ERROR) &
+            error stop 'Asymmetry was accepted by default'
+        call s%analyze(m, status, matrix_type='positive_definite', &
+            symmetry_tolerance=1.0d-3)
+        if (status /= LA_NO_ERROR) error stop 'Allowed asymmetry was rejected'
+        call s%factor(m, status)
+        if (status /= LA_NO_ERROR) error stop 'Tolerance was not kept'
+        call s%solve([5.001d0,5.001d0], y, status)
+        if (status /= LA_NO_ERROR .or. maxval(abs(y-1.0d0)) > 1.0d-12) &
+            error stop 'Mirrored entries were not averaged'
+        where (abs(m%values-1.002d0) < 1.0d-9) m%values = 1.1d0
+        call s%factor(m, status)
+        if (status /= LA_MATRIX_FORMAT_ERROR) &
+            error stop 'Asymmetry above the tolerance was accepted'
+        call s%analyze(m, status, symmetry_tolerance=1.0d-3)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'General matrix accepted a symmetry tolerance'
+    end subroutine
 end program

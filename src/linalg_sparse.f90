@@ -15,6 +15,8 @@ module linalg_sparse
         msr_schedule_arrays, msr_lu_solve_scheduled, &
         csr_find_entry, coo_to_csr_arrays, band_to_csr_arrays, &
         sparse_lu_factors, sparse_lu_factor, sparse_lu_solve
+    use linalg_sparse_cholesky, only : sparse_cholesky_factors, &
+        cholesky_postorder, cholesky_symbolic, cholesky_factor, cholesky_solve
     use ieee_arithmetic, only : ieee_value, ieee_quiet_nan, ieee_is_finite
     implicit none
     private
@@ -76,17 +78,19 @@ end type
 type :: sparse_direct_diagnostics
     !! Symbolic Cholesky fill and the most recent checked failure location.
     integer(int64) :: factor_entries = 0_int64
-        !! Predicted lower-factor entries when FILL_AVAILABLE is true.
+        !! Predicted lower-factor entries when FILL_AVAILABLE is true. Padding
+        !! that completes the dense panels is not counted.
     integer(int64) :: factor_index_bytes = 0_int64
         !! Estimated index bytes when STORAGE_ESTIMATE_AVAILABLE is true.
     integer(int64) :: factor_value_bytes = 0_int64
-        !! Estimated value bytes when STORAGE_ESTIMATE_AVAILABLE is true.
+        !! Estimated value bytes, including panel padding, when
+        !! STORAGE_ESTIMATE_AVAILABLE is true.
     logical :: fill_available = .false.
         !! Whether symbolic counting completed.
     logical :: storage_estimate_available = .false.
         !! Whether both factor payload estimates fit in int64.
     logical :: parallel_factor = .false.
-        !! Whether the most recent Cholesky factor selected the parallel path.
+        !! Whether the most recent Cholesky factorization ran in parallel.
     character(len=80) :: failure = ''
         !! Most recent checked Cholesky failure, or blank.
 end type
@@ -101,16 +105,17 @@ type :: sparse_direct_solver
         !! Symmetrically permuted pattern and numerical coefficients.
     type(sparse_lu_factors) :: factors
         !! Pivoted numerical LU factors of the permuted matrix.
-    integer, allocatable, dimension(:) :: chol_parent, chol_ptr, chol_rows
-        !! Cholesky elimination tree and symbolic lower-factor pattern.
-    real(real64), allocatable, dimension(:) :: chol_values
-        !! Numerical lower Cholesky factor in compressed-column order.
+    type(sparse_cholesky_factors) :: cholesky
+        !! Supernodal Cholesky factor of the permuted matrix.
     integer, allocatable, dimension(:) :: permutation, source_index
         !! New-to-original unknown mapping and original entry positions.
     real(real64) :: pivot_threshold = 1.0d0
         !! Threshold partial pivoting parameter.
     integer :: refinement_steps = 1
         !! Number of correction solves performed after the initial solve.
+    real(real64) :: symmetry_tolerance = -1.0d0
+        !! Accepted asymmetry relative to the largest entry, or negative to
+        !! compare each pair of entries to roundoff.
     logical :: analyzed = .false.
         !! The ordering and entry mapping have been constructed.
     logical :: factored = .false.
@@ -920,7 +925,7 @@ pure function validate_msr_lu(lu, ju) result(flag)
 end function
 
 subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
-    refinement_steps, matrix_type, permutation)
+    refinement_steps, matrix_type, permutation, symmetry_tolerance)
     !! Analyze a CSR pattern and cache a symmetric permutation. The optional
     !! RCM and nested dissection are heuristics, not fill or memory guarantees.
     !! Cholesky analysis additionally builds the symbolic lower-factor pattern.
@@ -945,8 +950,14 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
     integer, optional, intent(in), dimension(:) :: permutation
         !! One-based new-to-original permutation of 1 through matrix order;
         !! must have matrix-order entries and cannot be combined with ORDERING.
+    real(real64), intent(in), optional :: symmetry_tolerance
+        !! Largest accepted difference between mirrored entries of an SPD
+        !! matrix, relative to its largest entry; finite and nonnegative. By
+        !! default each pair must match to about 100 machine epsilons of its
+        !! own size. Kept for later factorizations; not valid for 'general'.
     type(csr_matrix) :: empty_matrix
     type(sparse_lu_factors) :: empty_factors
+    type(sparse_cholesky_factors) :: empty_cholesky
     integer, allocatable, dimension(:) :: inverse
     integer :: n, nnz, i, j, p, q, threads
     character(len=7) :: method
@@ -960,12 +971,10 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
     this%factors = empty_factors
     if (allocated(this%permutation)) deallocate(this%permutation)
     if (allocated(this%source_index)) deallocate(this%source_index)
-    if (allocated(this%chol_parent)) deallocate(this%chol_parent)
-    if (allocated(this%chol_ptr)) deallocate(this%chol_ptr)
-    if (allocated(this%chol_rows)) deallocate(this%chol_rows)
-    if (allocated(this%chol_values)) deallocate(this%chol_values)
+    this%cholesky = empty_cholesky
     this%pivot_threshold = 1.0d0
     this%refinement_steps = 1
+    this%symmetry_tolerance = -1.0d0
     flag = validate_csr_storage(a)
     if (flag /= LA_NO_ERROR) return
     n = size(a, 1)
@@ -990,8 +999,17 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
             flag = LA_INVALID_INPUT_ERROR
             return
         end if
-        flag = direct_symmetric(a)
+        if (present(symmetry_tolerance)) then
+            flag = LA_INVALID_INPUT_ERROR
+            if (.not.ieee_is_finite(symmetry_tolerance)) return
+            if (symmetry_tolerance < 0.0d0) return
+            this%symmetry_tolerance = symmetry_tolerance
+        end if
+        flag = direct_symmetric(a, this%symmetry_tolerance)
         if (flag /= LA_NO_ERROR) return
+    else if (present(symmetry_tolerance)) then
+        flag = LA_INVALID_INPUT_ERROR
+        return
     end if
     if (present(ordering)) then
         if (present(permutation)) then
@@ -1046,6 +1064,14 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
     do i = 1, n
         inverse(this%permutation(i)) = i
     end do
+    if (this%positive_definite) then
+        call cholesky_postorder(a%row_indices, a%column_indices, &
+            this%permutation, inverse, flag)
+        if (flag /= LA_NO_ERROR) then
+            this%diagnostics%failure = 'elimination tree allocation'
+            return
+        end if
+    end if
     this%original = a
     this%ordered = create_empty_csr_matrix(n, n, nnz)
     q = 1
@@ -1338,17 +1364,21 @@ subroutine direct_nd_bfs(a, at, root, member, distance, queue, tail)
 end subroutine
 
 ! ------------------------------------------------------------------------------
-function direct_symmetric(a) result(flag)
-    !! Check symmetric storage and values, allowing roundoff-level differences.
+function direct_symmetric(a, tolerance) result(flag)
+    !! Check symmetric storage and values within a tolerance.
     class(csr_matrix), intent(in) :: a
         !! Valid square CSR matrix.
+    real(real64), intent(in) :: tolerance
+        !! Accepted difference relative to the largest entry, or negative to
+        !! compare each pair of entries to roundoff.
     integer :: flag
         !! LA_NO_ERROR or LA_MATRIX_FORMAT_ERROR.
     type(csr_matrix) :: at
     integer, allocatable, dimension(:) :: mark, slot
     integer :: n, i, p, j
-    real(real64) :: left, right, scale
+    real(real64) :: left, right, largest, allowed
     n = size(a, 1)
+    largest = maxval(abs(a%values))
     at = transpose(a)
     allocate(mark(n), slot(n), source=0)
     flag = LA_MATRIX_FORMAT_ERROR
@@ -1365,9 +1395,10 @@ function direct_symmetric(a) result(flag)
             if (mark(j) /= i) return
             left = a%values(slot(j))
             right = at%values(p)
-            scale = max(abs(left), abs(right))
-            if (abs(left*0.5d0-right*0.5d0) > &
-                50.0d0*epsilon(0.0d0)*scale) return
+            allowed = 0.5d0*tolerance*largest
+            if (tolerance < 0.0d0) &
+                allowed = 50.0d0*epsilon(0.0d0)*max(abs(left), abs(right))
+            if (abs(left*0.5d0-right*0.5d0) > allowed) return
         end do
     end do
     flag = LA_NO_ERROR
@@ -1375,474 +1406,66 @@ end function
 
 ! ------------------------------------------------------------------------------
 subroutine direct_cholesky_analyze(this, flag)
-    !! Construct the elimination tree and lower-factor structural pattern.
+    !! Construct the supernodal lower-factor structure and its diagnostics.
     class(sparse_direct_solver), intent(inout) :: this
-        !! Solver with an ordered CSR pattern.
+        !! Solver with a postordered CSR pattern.
     integer, intent(out) :: flag
-        !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR for index capacity.
-    type(csr_matrix) :: at
-    integer, allocatable, dimension(:) :: ancestor, mark, counts, next
-    integer :: n, k, p, i, previous, stat
-    integer(int64) :: total, index_bytes, value_bytes
-    n = size(this%ordered, 1)
-    call csr_transpose_checked(this%ordered, at, flag)
-    if (flag /= LA_NO_ERROR) then
-        this%diagnostics%failure = 'analysis transpose allocation or capacity'
-        return
-    end if
-    allocate(this%chol_parent(n), ancestor(n), mark(n), counts(n), next(n), &
-        stat=stat)
-    if (stat /= 0) then
-        flag = LA_OUT_OF_MEMORY_ERROR
-        this%diagnostics%failure = 'symbolic workspace allocation'
-        return
-    end if
-    this%chol_parent = 0
-    ancestor = 0
-    ! Compress ancestor paths as upper-triangular columns are visited to
-    ! construct the elimination tree without explicitly forming the fill.
-    do k = 1, n
-        do p = at%row_indices(k), at%row_indices(k+1)-1
-            i = at%column_indices(p)
-            do while (i > 0 .and. i < k)
-                previous = ancestor(i)
-                ancestor(i) = k
-                if (previous == 0) this%chol_parent(i) = k
-                i = previous
-            end do
-        end do
-    end do
-    mark = 0
-    counts = 1
-    ! A column's tree reach identifies the lower-factor entries in that row.
-    ! Count first, then repeat the reach to populate columns in row order.
-    do k = 1, n
-        do p = at%row_indices(k), at%row_indices(k+1)-1
-            i = at%column_indices(p)
-            do while (i > 0 .and. i < k)
-                if (mark(i) == k) exit
-                mark(i) = k
-                counts(i) = counts(i)+1
-                i = this%chol_parent(i)
-            end do
-        end do
-    end do
-    total = 0_int64
-    do i = 1, n
-        total = total+int(counts(i),int64)
-    end do
-    this%diagnostics%factor_entries = total
-    this%diagnostics%fill_available = .true.
+        !! LA_NO_ERROR or LA_OUT_OF_MEMORY_ERROR.
+    integer(int64) :: index_bytes, value_bytes
+
+    call cholesky_symbolic(this%ordered%row_indices, &
+        this%ordered%column_indices, this%cholesky, flag, &
+        this%diagnostics%failure)
+    this%diagnostics%factor_entries = this%cholesky%entries
+    this%diagnostics%fill_available = this%cholesky%entries > 0_int64
+    if (flag /= LA_NO_ERROR) return
     index_bytes = int(storage_size(0)/8,int64)
     value_bytes = int(storage_size(0.0d0)/8,int64)
-    if (total <= huge(total)/value_bytes .and. &
-        total <= huge(total)/index_bytes-int(n,int64)-1_int64) then
-        this%diagnostics%factor_index_bytes = &
-            (total+int(n,int64)+1_int64)*index_bytes
-        this%diagnostics%factor_value_bytes = total*value_bytes
-        this%diagnostics%storage_estimate_available = .true.
-    end if
-    flag = LA_OUT_OF_MEMORY_ERROR
-    if (total >= int(huge(i),int64)) then
-        this%diagnostics%failure = 'factor pointer capacity'
-        return
-    end if
-    allocate(this%chol_ptr(n+1), stat=stat)
-    if (stat /= 0) then
-        this%diagnostics%failure = 'factor pointer allocation'
-        return
-    end if
-    this%chol_ptr(1) = 1
-    total = 1
-    do i = 1, n
-        total = total+int(counts(i),int64)
-        this%chol_ptr(i+1) = int(total)
-    end do
-    allocate(this%chol_rows(int(total)-1), stat=stat)
-    if (stat /= 0) then
-        this%diagnostics%failure = 'factor row-index allocation'
-        return
-    end if
-    do i = 1, n
-        this%chol_rows(this%chol_ptr(i)) = i
-        next(i) = this%chol_ptr(i)+1
-    end do
-    mark = 0
-    do k = 1, n
-        do p = at%row_indices(k), at%row_indices(k+1)-1
-            i = at%column_indices(p)
-            do while (i > 0 .and. i < k)
-                if (mark(i) == k) exit
-                mark(i) = k
-                this%chol_rows(next(i)) = k
-                next(i) = next(i)+1
-                i = this%chol_parent(i)
-            end do
-        end do
-    end do
-    flag = LA_NO_ERROR
+    if (this%cholesky%storage > huge(value_bytes)/value_bytes) return
+    this%diagnostics%factor_index_bytes = this%cholesky%indices*index_bytes
+    this%diagnostics%factor_value_bytes = this%cholesky%storage*value_bytes
+    this%diagnostics%storage_estimate_available = .true.
 end subroutine
 
 ! ------------------------------------------------------------------------------
-subroutine direct_cholesky_factor(this, flag, compact)
+subroutine direct_cholesky_factor(this, flag)
     !! Numerically factor the ordered SPD matrix using its symbolic pattern.
     class(sparse_direct_solver), intent(inout) :: this
         !! Analyzed solver with current ordered coefficients.
     integer, intent(out) :: flag
-        !! LA_NO_ERROR, LA_POSITIVE_DEFINITE_ERROR, or allocation failure.
-    logical, intent(in) :: compact
-        !! Derive predecessor columns from slots instead of storing them.
-    type(csr_matrix) :: at
-    integer, allocatable, dimension(:) :: mark, reach, next
-    integer(int64), allocatable, dimension(:) :: key
-    real(real64), allocatable, dimension(:) :: work
-    real(real64) :: value, diagonal
-    integer :: n, k, p, i, count, t, j, stat, threads
-    logical :: attempted
+        !! LA_NO_ERROR, LA_POSITIVE_DEFINITE_ERROR, or LA_OUT_OF_MEMORY_ERROR.
+    integer :: threads
 
-    threads = direct_thread_count(size(this%chol_rows))
-    if (threads > 1) then
-        call direct_cholesky_factor_parallel( &
-            this, threads, attempted, flag, compact)
-        if (attempted) return
-    end if
-    n = size(this%ordered, 1)
-    call csr_transpose_checked(this%ordered, at, flag)
-    if (flag /= LA_NO_ERROR) then
-        this%diagnostics%failure = 'factor transpose allocation or capacity'
-        return
-    end if
-    if (allocated(this%chol_values)) deallocate(this%chol_values)
-    allocate(this%chol_values(size(this%chol_rows)), stat=stat)
-    flag = LA_OUT_OF_MEMORY_ERROR
-    if (stat /= 0) then
-        this%diagnostics%failure = 'factor value allocation'
-        return
-    end if
-    allocate(mark(n), reach(n), next(n), key(n), work(n), stat=stat)
-    if (stat /= 0) then
-        this%diagnostics%failure = 'serial factor workspace allocation'
-        return
-    end if
-    mark = 0
-    work = 0.0d0
-    next = this%chol_ptr(:n)+1
-    key = [(int(i,int64), i=1,n)]
-    flag = LA_POSITIVE_DEFINITE_ERROR
-    do k = 1, n
-        count = 0
-        do p = at%row_indices(k), at%row_indices(k+1)-1
-            i = at%column_indices(p)
-            if (i > k) cycle
-            work(i) = at%values(p)
-            do while (i > 0 .and. i < k)
-                if (mark(i) == k) exit
-                mark(i) = k
-                count = count+1
-                reach(count) = i
-                i = this%chol_parent(i)
-            end do
-        end do
-        ! Increasing vertex order is a valid order for the left-looking
-        ! updates; each completed column contributes to later row entries.
-        call direct_sort_neighbors(reach(:count), key)
-        diagonal = work(k)
-        do t = 1, count
-            i = reach(t)
-            value = work(i)/this%chol_values(this%chol_ptr(i))
-            if (.not.ieee_is_finite(value)) return
-            do p = this%chol_ptr(i)+1, next(i)-1
-                j = this%chol_rows(p)
-                work(j) = work(j)-this%chol_values(p)*value
-            end do
-            diagonal = diagonal-value*value
-            this%chol_values(next(i)) = value
-            next(i) = next(i)+1
-        end do
-        if (.not.ieee_is_finite(diagonal) .or. diagonal <= 0.0d0) return
-        this%chol_values(this%chol_ptr(k)) = sqrt(diagonal)
-        work(k) = 0.0d0
-        do t = 1, count
-            work(reach(t)) = 0.0d0
-        end do
-    end do
-    flag = LA_NO_ERROR
+    threads = 1
+    if (.not.omp_in_parallel()) &
+        threads = min(omp_get_max_threads(), omp_get_thread_limit())
+    call cholesky_factor(this%ordered%row_indices, &
+        this%ordered%column_indices, this%ordered%values, this%cholesky, &
+        threads, this%diagnostics%parallel_factor, flag, &
+        this%diagnostics%failure)
 end subroutine
 
 ! ------------------------------------------------------------------------------
-subroutine direct_cholesky_factor_parallel( &
-    this, requested, attempted, flag, compact)
-    !! Factor independent elimination-tree levels in parallel when worthwhile.
-    !! A row only reads completed descendant rows and writes its own entries.
-    class(sparse_direct_solver), intent(inout) :: this
-        !! Analyzed solver with current ordered coefficients.
-    integer, intent(in) :: requested
-        !! Maximum team size permitted by the runtime and work threshold.
-    logical, intent(out) :: attempted
-        !! True if the parallel path was selected, including allocation errors.
-    integer, intent(out) :: flag
-        !! LA_NO_ERROR, LA_POSITIVE_DEFINITE_ERROR, or allocation failure.
-    logical, intent(in) :: compact
-        !! Trade binary searches for a smaller row-index workspace.
-    type(csr_matrix) :: at
-    integer, allocatable, dimension(:) :: level, level_ptr, level_rows, next
-    integer, allocatable, dimension(:) :: row_ptr, row_columns, row_slots
-    integer(int64), allocatable, dimension(:) :: level_work
-    integer(int64) :: parallel_work
-    real(real64), allocatable, dimension(:,:) :: work
-    integer :: n, i, k, p, l, levels, threads, stat, width, tid, row_flag
-    integer :: failed
-    integer(int64), parameter :: minimum_level_work = 50000_int64
-
-    attempted = .false.
-    flag = LA_OUT_OF_MEMORY_ERROR
-    n = size(this%ordered, 1)
-    allocate(level(n), stat=stat)
-    if (stat /= 0) then
-        this%diagnostics%failure = 'parallel level allocation'
-        attempted = .true.
-        return
-    end if
-    level = 1
-    do i = 1, n
-        k = this%chol_parent(i)
-        if (k > 0) level(k) = max(level(k), level(i)+1)
-    end do
-    levels = maxval(level)
-    allocate(level_ptr(levels+1), level_work(levels), stat=stat)
-    if (stat /= 0) then
-        this%diagnostics%failure = 'parallel level workspace allocation'
-        attempted = .true.
-        return
-    end if
-    level_ptr = 0
-    level_work = 0
-    do i = 1, n
-        level_ptr(level(i)+1) = level_ptr(level(i)+1)+1
-        level_work(level(i)) = level_work(level(i))+1
-        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
-            k = this%chol_rows(p)
-            level_work(level(k)) = level_work(level(k)) + &
-                int(p-this%chol_ptr(i),int64)
-        end do
-    end do
-    threads = min(requested, max(1,maxval(level_ptr(2:))/2))
-    parallel_work = 0
-    do l = 1, levels
-        if (level_ptr(l+1) >= 2*threads .and. &
-            level_work(l) >= minimum_level_work) then
-            parallel_work = parallel_work+level_work(l)
-        end if
-    end do
-    ! Avoid creating a team and extra factor-index arrays when the levels
-    ! contain too little of the estimated work to offset their overhead.
-    if (threads < 2 .or. parallel_work == 0 .or. &
-        parallel_work < sum(level_work)/5) return
-    attempted = .true.
-    this%diagnostics%parallel_factor = .true.
-    allocate(level_rows(n), next(max(n,levels)), row_ptr(n+1), &
-        row_slots(size(this%chol_rows)-n), work(n,threads), stat=stat)
-    if (stat /= 0) then
-        this%diagnostics%failure = 'parallel factor workspace allocation'
-        return
-    end if
-    if (compact) then
-        allocate(row_columns(0), stat=stat)
-    else
-        allocate(row_columns(size(this%chol_rows)-n), stat=stat)
-    end if
-    if (stat /= 0) then
-        this%diagnostics%failure = 'parallel column workspace allocation'
-        return
-    end if
-    level_ptr(1) = 1
-    do l = 1, levels
-        level_ptr(l+1) = level_ptr(l+1)+level_ptr(l)
-    end do
-    next(:levels) = level_ptr(:levels)
-    do i = 1, n
-        l = level(i)
-        level_rows(next(l)) = i
-        next(l) = next(l)+1
-    end do
-    row_ptr = 0
-    do i = 1, n
-        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
-            k = this%chol_rows(p)
-            row_ptr(k+1) = row_ptr(k+1)+1
-        end do
-    end do
-    row_ptr(1) = 1
-    do i = 1, n
-        row_ptr(i+1) = row_ptr(i+1)+row_ptr(i)
-    end do
-    next(:n) = row_ptr(:n)
-    do i = 1, n
-        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
-            k = this%chol_rows(p)
-            if (.not.compact) row_columns(next(k)) = i
-            row_slots(next(k)) = p
-            next(k) = next(k)+1
-        end do
-    end do
-    if (allocated(this%chol_values)) deallocate(this%chol_values)
-    allocate(this%chol_values(size(this%chol_rows)), stat=stat)
-    if (stat /= 0) then
-        this%diagnostics%failure = 'factor value allocation'
-        return
-    end if
-    call csr_transpose_checked(this%ordered, at, flag)
-    if (flag /= LA_NO_ERROR) then
-        this%diagnostics%failure = 'factor transpose allocation or capacity'
-        return
-    end if
-    work = 0.0d0
-    failed = 0
-    !$omp parallel default(shared) private(l,k,i,tid,row_flag,width) &
-    !$omp num_threads(threads)
-    tid = omp_get_thread_num()+1
-    do l = 1, levels
-        width = level_ptr(l+1)-level_ptr(l)
-        if (width >= 2*threads .and. &
-            level_work(l) >= minimum_level_work) then
-            !$omp do schedule(dynamic,1) reduction(ior:failed)
-            do i = level_ptr(l), level_ptr(l+1)-1
-                k = level_rows(i)
-                call direct_cholesky_row(this, at, k, row_ptr, row_columns, &
-                    row_slots, work(:,tid), row_flag, compact)
-                if (row_flag /= LA_NO_ERROR) failed = 1
-            end do
-            !$omp end do
-        else
-            !$omp single
-            do i = level_ptr(l), level_ptr(l+1)-1
-                k = level_rows(i)
-                call direct_cholesky_row(this, at, k, row_ptr, row_columns, &
-                    row_slots, work(:,tid), row_flag, compact)
-                if (row_flag /= LA_NO_ERROR) then
-                    failed = 1
-                    exit
-                end if
-            end do
-            !$omp end single
-        end if
-        if (failed /= 0) exit
-        ! All threads must observe this level's status before another level
-        ! can set FAILED; otherwise a late reader could skip the next barrier.
-        !$omp barrier
-    end do
-    !$omp end parallel
-    flag = LA_NO_ERROR
-    if (failed /= 0) flag = LA_POSITIVE_DEFINITE_ERROR
-end subroutine
-
-! ------------------------------------------------------------------------------
-subroutine direct_cholesky_row(this, at, k, row_ptr, row_columns, row_slots, &
-    work, flag, compact)
-    !! Compute one row using completed descendant rows and private workspace.
-    class(sparse_direct_solver), intent(inout) :: this
-        !! Solver whose completed factor entries are read and row K is written.
-    type(csr_matrix), intent(in) :: at
-        !! Transpose of the ordered coefficient matrix.
-    integer, intent(in) :: k
-        !! Row to factor.
-    integer, intent(in), dimension(:) :: row_ptr
-        !! Pointers into the off-diagonal row lists.
-    integer, intent(in), dimension(:) :: row_columns
-        !! Increasing predecessor columns for every row.
-    integer, intent(in), dimension(:) :: row_slots
-        !! Corresponding positions in the compressed-column factor.
-    real(real64), intent(inout), dimension(:) :: work
-        !! Thread-private, initially zero workspace.
-    integer, intent(out) :: flag
-        !! LA_NO_ERROR or LA_POSITIVE_DEFINITE_ERROR.
-    logical, intent(in) :: compact
-        !! Whether predecessor columns must be recovered from factor slots.
-    integer :: p, t, i, j, slot
-    real(real64) :: value, diagonal
-
-    do p = at%row_indices(k), at%row_indices(k+1)-1
-        i = at%column_indices(p)
-        if (i <= k) work(i) = at%values(p)
-    end do
-    diagonal = work(k)
-    flag = LA_POSITIVE_DEFINITE_ERROR
-    do t = row_ptr(k), row_ptr(k+1)-1
-        slot = row_slots(t)
-        if (compact) then
-            i = direct_factor_column(this%chol_ptr, slot)
-        else
-            i = row_columns(t)
-        end if
-        value = work(i)/this%chol_values(this%chol_ptr(i))
-        if (.not.ieee_is_finite(value)) return
-        do p = this%chol_ptr(i)+1, slot-1
-            j = this%chol_rows(p)
-            work(j) = work(j)-this%chol_values(p)*value
-        end do
-        diagonal = diagonal-value*value
-        this%chol_values(slot) = value
-    end do
-    if (.not.ieee_is_finite(diagonal) .or. diagonal <= 0.0d0) return
-    this%chol_values(this%chol_ptr(k)) = sqrt(diagonal)
-    work(k) = 0.0d0
-    do t = row_ptr(k), row_ptr(k+1)-1
-        if (compact) then
-            i = direct_factor_column(this%chol_ptr, row_slots(t))
-        else
-            i = row_columns(t)
-        end if
-        work(i) = 0.0d0
-    end do
-    flag = LA_NO_ERROR
-end subroutine
-
-! ------------------------------------------------------------------------------
-pure integer function direct_factor_column(ptr, slot) result(column)
-    !! Find the factor column containing SLOT in increasing column pointers.
-    integer, intent(in), dimension(:) :: ptr
-        !! One-based factor column pointers.
-    integer, intent(in) :: slot
-        !! Valid position in the factor.
-    integer :: low, high, middle
-    low = 1
-    high = size(ptr)-1
-    do while (low < high)
-        middle = low+(high-low+1)/2
-        if (ptr(middle) <= slot) then
-            low = middle
-        else
-            high = middle-1
-        end if
-    end do
-    column = low
-end function
-
-! ------------------------------------------------------------------------------
-subroutine direct_cholesky_solve(this, b, x)
-    !! Apply prepared sparse lower and transposed-lower triangular solves.
+subroutine direct_apply_factors(this, b, x, flag)
+    !! Solve with the prepared factors in ordered coordinates.
     class(sparse_direct_solver), intent(in) :: this
-        !! Solver with numerical Cholesky factors.
+        !! Solver with numerical factors.
     real(real64), intent(in), dimension(:) :: b
-        !! Right-hand side in ordered coordinates.
-    real(real64), intent(out), dimension(:) :: x
-        !! Solution in ordered coordinates.
-    integer :: i, p, n
-    n = size(b)
-    x = b
-    do i = 1, n
-        x(i) = x(i)/this%chol_values(this%chol_ptr(i))
-        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
-            x(this%chol_rows(p)) = x(this%chol_rows(p)) - &
-                this%chol_values(p)*x(i)
-        end do
-    end do
-    do i = n, 1, -1
-        do p = this%chol_ptr(i)+1, this%chol_ptr(i+1)-1
-            x(i) = x(i)-this%chol_values(p)*x(this%chol_rows(p))
-        end do
-        x(i) = x(i)/this%chol_values(this%chol_ptr(i))
-    end do
+        !! Ordered right-hand side.
+    real(real64), intent(out), contiguous, dimension(:) :: x
+        !! Ordered solution.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR, LA_INVALID_OPERATION_ERROR for a nonfinite solution, or
+        !! LA_OUT_OF_MEMORY_ERROR.
+    if (this%positive_definite) then
+        x = b
+        call cholesky_solve(this%cholesky, x, flag)
+        if (flag /= LA_NO_ERROR) return
+    else
+        call sparse_lu_solve(this%factors, b, x)
+    end if
+    flag = LA_NO_ERROR
+    if (.not.all(ieee_is_finite(x))) flag = LA_INVALID_OPERATION_ERROR
 end subroutine
 
 ! ------------------------------------------------------------------------------
@@ -1927,12 +1550,9 @@ subroutine direct_factor(this, a, flag, compact_workspace)
         !! for LU, LA_POSITIVE_DEFINITE_ERROR for Cholesky, or an index,
         !! allocation, or numerical error.
     logical, optional, intent(in) :: compact_workspace
-        !! For parallel Cholesky, omit predecessor-column storage at the
-        !! expense of binary searches. Defaults to false; ignored for LU.
+        !! Accepted for compatibility and ignored. The factorization no longer
+        !! needs the workspace that this option reduced.
     integer :: n, i, ierr, threads
-    logical :: compact
-    compact = .false.
-    if (present(compact_workspace)) compact = compact_workspace
     this%factored = .false.
     this%diagnostics%failure = ''
     this%diagnostics%parallel_factor = .false.
@@ -1947,7 +1567,7 @@ subroutine direct_factor(this, a, flag, compact_workspace)
     if (any(a%row_indices /= this%original%row_indices)) return
     if (any(a%column_indices /= this%original%column_indices)) return
     if (this%positive_definite) then
-        flag = direct_symmetric(a)
+        flag = direct_symmetric(a, this%symmetry_tolerance)
         if (flag /= LA_NO_ERROR) return
     end if
     threads = direct_thread_count(size(a%values))
@@ -1964,7 +1584,7 @@ subroutine direct_factor(this, a, flag, compact_workspace)
         end do
     end if
     if (this%positive_definite) then
-        call direct_cholesky_factor(this, flag, compact)
+        call direct_cholesky_factor(this, flag)
         if (flag /= LA_NO_ERROR) return
     else
         call sparse_lu_factor(n, this%ordered%values, &
@@ -2000,7 +1620,8 @@ subroutine direct_solve(this, b, x, flag)
         !! Caller-owned N-element solution.
     integer, intent(out) :: flag
         !! LA_NO_ERROR, an initialization/dimension/input error, or
-        !! LA_INVALID_OPERATION_ERROR for nonfinite numerical results.
+        !! LA_INVALID_OPERATION_ERROR for nonfinite numerical results, or
+        !! LA_OUT_OF_MEMORY_ERROR.
     real(real64), allocatable, dimension(:) :: rhs, work, residual
     integer :: n, step
     x = ieee_value(0.0d0, ieee_quiet_nan)
@@ -2013,37 +1634,29 @@ subroutine direct_solve(this, b, x, flag)
     if (.not.all(ieee_is_finite(b))) return
     allocate(rhs(n), work(n), residual(n))
     rhs = b(this%permutation)
-    if (this%positive_definite) then
-        call direct_cholesky_solve(this, rhs, work)
-    else
-        call sparse_lu_solve(this%factors, rhs, work)
-    end if
-    flag = LA_INVALID_OPERATION_ERROR
-    if (.not.all(ieee_is_finite(work))) return
+    call direct_apply_factors(this, rhs, work, flag)
+    if (flag /= LA_NO_ERROR) return
     x(this%permutation) = work
     do step = 1, this%refinement_steps
         call direct_residual(this%original, b, x, residual)
+        flag = LA_INVALID_OPERATION_ERROR
         if (.not.all(ieee_is_finite(residual))) then
             x = ieee_value(0.0d0, ieee_quiet_nan)
             return
         end if
         rhs = residual(this%permutation)
-        if (this%positive_definite) then
-            call direct_cholesky_solve(this, rhs, work)
-        else
-            call sparse_lu_solve(this%factors, rhs, work)
-        end if
-        if (.not.all(ieee_is_finite(work))) then
+        call direct_apply_factors(this, rhs, work, flag)
+        if (flag /= LA_NO_ERROR) then
             x = ieee_value(0.0d0, ieee_quiet_nan)
             return
         end if
         x(this%permutation) = x(this%permutation) + work
         if (.not.all(ieee_is_finite(x))) then
+            flag = LA_INVALID_OPERATION_ERROR
             x = ieee_value(0.0d0, ieee_quiet_nan)
             return
         end if
     end do
-    flag = LA_NO_ERROR
 end subroutine
 
 ! ------------------------------------------------------------------------------
@@ -2114,7 +1727,8 @@ end function
 
 ! ------------------------------------------------------------------------------
 pure function direct_factor_nonzeros(this) result(nnz)
-    !! Count stored L entries for Cholesky, or L and U entries for LU.
+    !! Count L entries for Cholesky, or L and U entries for LU. Padding in the
+    !! dense Cholesky panels is not counted.
     class(sparse_direct_solver), intent(in) :: this
         !! Solver to inspect.
     integer(int64) :: nnz
@@ -2122,7 +1736,7 @@ pure function direct_factor_nonzeros(this) result(nnz)
     nnz = 0
     if (.not.this%factored) return
     if (this%positive_definite) then
-        nnz = size(this%chol_values,kind=int64)
+        nnz = this%cholesky%entries
     else
         nnz = size(this%factors%l_values,kind=int64) + &
             size(this%factors%u_values,kind=int64)

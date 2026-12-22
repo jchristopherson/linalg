@@ -77,15 +77,18 @@ cmake --build build
 CMake will search for existing installations of BLAS, LAPACK, and ARPACK (via `find_package`).  If any of these are not found on the system, CMake will automatically download and build reference versions of the missing libraries as part of the build, so no additional setup is required to get a working build.
 
 For the optional Intel oneMKL PARDISO solver on 64-bit Windows or Linux,
-activate an Intel Fortran compiler and oneMKL environment, then configure with
+activate a oneMKL environment and an Intel or GNU Fortran compiler, then
+configure with
 `-DLINALG_ENABLE_MKL_PARDISO=ON`. Set `MKL_DIR` to the directory containing
 `MKLConfig.cmake` if CMake cannot locate it. The option requires oneMKL and
 fails configuration if it is unavailable; it never silently selects the
-native solver. The build uses oneMKL's LP64 BLAS/LAPACK interface and Intel
-OpenMP, and PARDISO's separate 64-bit-index interface. ARPACK must use the
-compatible LP64 ABI. Intel Fortran and Intel-threaded oneMKL are currently
-required to avoid mixing incompatible OpenMP runtimes. The option is off by
-default; FPM builds remain native-only. The optional module lives outside
+native solver. The build uses oneMKL's LP64 BLAS/LAPACK interface and
+PARDISO's separate 64-bit-index interface. ARPACK must use the compatible LP64
+ABI. Intel Fortran links to Intel-threaded oneMKL. gfortran links to
+GNU-threaded oneMKL on Linux, so that both use one OpenMP runtime. oneMKL has
+no GNU-threaded library on Windows, so gfortran links to `mkl_rt` there, which
+also needs Intel's OpenMP runtime (`libiomp5md.dll`) on `PATH`. The option is
+off by default; FPM builds remain native-only. The optional module lives outside
 `src` so FPM does not compile or link it. oneMKL is subject to Intel's license.
 Keep oneMKL's complete runtime directory on the library search path (including
 `PATH` on Windows), since it loads processor-specific libraries at runtime.
@@ -214,7 +217,10 @@ if (status /= LA_NO_ERROR) error stop "Direct solve failed"
 
 `matrix_type` is `"general"` by default, or `"positive_definite"` for
 Cholesky. SPD input must have a symmetric stored pattern and matching values
-within approximately 100 machine epsilons relative to each entry; numerical
+within approximately 100 machine epsilons relative to each entry. That test
+rejects entries that nearly cancel during assembly, so `symmetry_tolerance`
+optionally accepts differences up to that fraction of the largest matrix
+entry instead. The factors use one entry of each mirrored pair. Numerical
 factorization rejects nonpositive pivots. `ordering` is `"natural"` by
 default, `"rcm"` for reverse Cuthill-McKee, or `"nd"` for a recursive
 breadth-first-separator nested-dissection heuristic on the undirected
@@ -229,9 +235,10 @@ entries for LU, including stored unit L diagonals.
 For Cholesky, `get_diagnostics()` returns symbolic factor entries when
 `fill_available` is true, including after a checked capacity or allocation
 failure. `storage_estimate_available` indicates whether index and value byte
-estimates fit in `int64`. These payloads exclude matrices,
+estimates fit in `int64`. The value bytes include the zeros stored to form
+dense blocks, which the entry counts exclude. These payloads exclude matrices,
 temporary workspace, and allocator overhead. The `failure` string identifies
-the most recent checked Cholesky allocation or factor-pointer-capacity failure;
+the most recent checked Cholesky allocation failure;
 other failure paths may leave it blank. `parallel_factor` reports whether the
 most recent numerical factorization selected the parallel path.
 
@@ -249,23 +256,23 @@ ordering, one refinement step, and its existing `droptol` pivot-threshold
 argument. Singular matrices retain the legacy NaN result. The separately
 named `sparse_lu_factorization` remains the ILUT-GMRES iterative solver.
 
-These are native **scalar** sparse factorizations, not supernodal or
-multifrontal PARDISO equivalents. Fill and peak memory can be very large for
-3D problems; neither 500,000-equation performance nor GPU support is
-established. Ordering, factor nonzeros, and total memory must be measured for
-the application. Matrix permutation, coefficient preparation, and residual
-work use guarded OpenMP. Cholesky can factor independent elimination-tree
-levels concurrently when a work estimate justifies the extra workspace and
-thread synchronization; otherwise it uses the serial algorithm. Parallel
-levels require additional temporary factor-index arrays and one work vector
-per thread. Passing `compact_workspace=.true.` to `factor` omits one
-factor-sized integer array on the parallel Cholesky path, using binary searches
-instead. It does not affect the serial or LU paths and can increase runtime.
-The ordering and matrix structure determine available parallelism;
-the `"nd"` heuristic does not guarantee speedup. LU factorization and
-triangular solves remain serial. OpenMP runtime settings control the thread
-limit, nested teams are avoided, and separately threaded BLAS or concurrent
-application threads may need their own limits.
+Cholesky is **supernodal**: columns with similar structure are stored and
+factored as dense blocks using level-3 BLAS, so its speed depends on the BLAS
+library. An optimized library such as OpenBLAS or oneMKL is strongly
+recommended. LU remains a scalar algorithm and is much slower on large
+problems. Fill and peak memory can be very large for 3D problems with either
+method. A good ordering matters as much as the kernel: on a 3D elasticity
+grid, a geometric `permutation` can halve the fill of `"nd"`. Measure factor
+nonzeros and total memory for the application.
+
+Matrix permutation, coefficient preparation, residual work, and Cholesky
+factorization use guarded OpenMP. Cholesky factors independent blocks as
+OpenMP tasks when the work justifies it. LU factorization and triangular
+solves remain serial. OpenMP runtime settings control the thread limit, and
+nested teams are avoided. Each task calls BLAS, so limit a separately threaded
+BLAS (for example `OPENBLAS_NUM_THREADS=1`) if the threads compete.
+The `compact_workspace` argument of `factor` is kept for compatibility and has
+no effect, since the supernodal method does not need the array it omitted.
 Some internal sparse allocations use the Fortran runtime's default allocation
 failure behavior, so extremely large factorizations may terminate rather than
 return a recoverable status.
@@ -294,12 +301,45 @@ if (status /= LA_NO_ERROR) error stop "PARDISO release failed"
 `matrix_type` may be `"general"` (default), `"positive_definite"`, or
 `"symmetric_indefinite"` for shifted systems. Symmetric input must include
 both triangles and every diagonal, with matching values to approximately 100
-machine epsilons. Unsorted rows are accepted and sorted internally. Reuse
+machine epsilons of each entry, or to `symmetry_tolerance` times the largest
+entry if that option is given. Mirrored entries are averaged. Unsorted rows are accepted and sorted internally. Reuse
 `factor` for new values with exactly the original CSR layout. `solve` requires
 preallocated, nonoverlapping vectors, returns a status, and fills the output
 with NaNs on failure. `backend_status()` returns the latest raw PARDISO code.
 The type implements `checked_linear_solver` and can be passed directly to
 `eigen_symmetric_checked`.
+
+`analyze` also accepts these optional numerical settings, which apply to every
+later factorization. oneMKL's defaults are used for any that are omitted.
+
+| Argument | Matrix types | Effect |
+| --- | --- | --- |
+| `scaling` | general, symmetric indefinite | Scale rows and columns |
+| `matching` | general, symmetric indefinite | Move large entries onto or near the diagonal |
+| `pivoting` | symmetric indefinite | `"bunch_kaufman"` (1-by-1 and 2-by-2 pivots) or `"diagonal"` |
+| `pivot_perturbation` | general, symmetric indefinite | Replace pivots below about `10**(-pivot_perturbation)` times the matrix norm |
+| `symmetry_tolerance` | positive definite, symmetric indefinite | Accepted asymmetry relative to the largest entry |
+
+An option that does not apply to the matrix type returns
+`LA_INVALID_INPUT_ERROR`. Try scaling and matching together for difficult
+indefinite systems, such as saddle-point or nearly incompressible problems:
+
+```fortran
+integer :: positive, negative, perturbed
+
+call direct%analyze(coefficients, status, matrix_type="symmetric_indefinite", &
+    scaling=.true., matching=.true., symmetry_tolerance=1.0d-12)
+if (status == LA_NO_ERROR) call direct%factor(coefficients, status)
+if (status == LA_NO_ERROR) call direct%eigenvalue_counts(positive, negative, &
+    status, perturbed)
+```
+
+`eigenvalue_counts` returns the numbers of positive and negative eigenvalues
+found by the factorization. For `K - shift*M` with positive-definite `M`,
+`negative` is the number of eigenvalues below `shift`, which can confirm that
+an eigenvalue search missed none. For a tangent stiffness matrix, a nonzero
+`negative` indicates an unstable state. Do not rely on the counts if `perturbed`,
+the number of replaced pivots, is nonzero.
 
 PARDISO objects are **shared handles**, not independent value copies:
 assignment aliases the same state, and release, reanalysis, or finalization
@@ -309,7 +349,7 @@ Fortran's intrinsic assignment of enclosing objects bypasses defined
 component assignment. Check `is_analyzed()` or `is_factored()` before reuse.
 Do not release or mutate a handle concurrently with another operation.
 PARDISO operations are serialized across handles; PARDISO itself can use
-multiple Intel OpenMP threads. Control these using `MKL_NUM_THREADS` and
+multiple OpenMP threads. Control these using `MKL_NUM_THREADS` and
 `OMP_NUM_THREADS`; oneMKL's settings can override the OpenMP defaults.
 PARDISO may use pivot perturbation and refinement according to oneMKL's
 defaults; always check the application's residual. The library's CSR input

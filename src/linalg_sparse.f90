@@ -15,6 +15,7 @@ module linalg_sparse
         msr_schedule_arrays, msr_lu_solve_scheduled, &
         csr_find_entry, coo_to_csr_arrays, band_to_csr_arrays, &
         sparse_lu_factors, sparse_lu_factor, sparse_lu_solve
+    use linalg_nested_dissection, only : nested_dissection_order
     use linalg_sparse_cholesky, only : sparse_cholesky_factors, &
         cholesky_postorder, cholesky_symbolic, cholesky_factor, cholesky_solve
     use ieee_arithmetic, only : ieee_value, ieee_quiet_nan, ieee_is_finite
@@ -925,9 +926,9 @@ pure function validate_msr_lu(lu, ju) result(flag)
 end function
 
 subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
-    refinement_steps, matrix_type, permutation, symmetry_tolerance)
-    !! Analyze a CSR pattern and cache a symmetric permutation. The optional
-    !! RCM and nested dissection are heuristics, not fill or memory guarantees.
+    refinement_steps, matrix_type, permutation, symmetry_tolerance, nodes)
+    !! Analyze a CSR pattern and cache a symmetric permutation. The orderings
+    !! are heuristics, not fill or memory guarantees.
     !! Cholesky analysis additionally builds the symbolic lower-factor pattern.
     !! Failure clears the previous analysis and numerical factors.
     class(sparse_direct_solver), intent(inout) :: this
@@ -940,7 +941,10 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
         !! LA_INVALID_INPUT_ERROR for options, or LA_OUT_OF_MEMORY_ERROR
         !! for Cholesky index capacity or checked symbolic allocation.
     character(len=*), intent(in), optional :: ordering
-        !! 'natural' (default), 'rcm', or 'nd' for nested dissection.
+        !! 'natural' (default), 'rcm', 'nd' for nested dissection with
+        !! breadth-first separators, or 'mlnd' for multilevel nested
+        !! dissection, which takes longer but usually has less fill,
+        !! especially on finite-element meshes.
     real(real64), intent(in), optional :: pivot_threshold
         !! Finite threshold in (0,1]; defaults to full partial pivoting.
     integer, intent(in), optional :: refinement_steps
@@ -955,6 +959,11 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
         !! matrix, relative to its largest entry; finite and nonnegative. By
         !! default each pair must match to about 100 machine epsilons of its
         !! own size. Kept for later factorizations; not valid for 'general'.
+    integer, optional, intent(in), dimension(:) :: nodes
+        !! Positive mesh-node number of each row, with any numbering; valid
+        !! only for 'mlnd'. Rows with the same column indices are always
+        !! ordered together. Supply this when rows of one node differ, for
+        !! example because zero coefficients are not stored.
     type(csr_matrix) :: empty_matrix
     type(sparse_lu_factors) :: empty_factors
     type(sparse_cholesky_factors) :: empty_cholesky
@@ -1017,11 +1026,16 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
             return
         end if
         if (ordering /= 'natural' .and. ordering /= 'rcm' .and. &
-            ordering /= 'nd') then
+            ordering /= 'nd' .and. ordering /= 'mlnd') then
             flag = LA_INVALID_INPUT_ERROR
             return
         end if
         method = ordering
+    end if
+    if (present(nodes)) then
+        flag = LA_INVALID_INPUT_ERROR
+        if (method /= 'mlnd' .or. size(nodes) /= n) return
+        if (any(nodes < 1)) return
     end if
     if (present(pivot_threshold)) then
         if (.not.ieee_is_finite(pivot_threshold)) then
@@ -1058,6 +1072,9 @@ subroutine direct_analyze(this, a, flag, ordering, pivot_threshold, &
         call direct_rcm_order(a, this%permutation)
     else if (method == 'nd') then
         call direct_nd_order(a, this%permutation)
+    else if (method == 'mlnd') then
+        call nested_dissection_order(a%row_indices, a%column_indices, &
+            this%permutation, nodes)
     else
         this%permutation = [(i, i=1,n)]
     end if

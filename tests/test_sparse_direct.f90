@@ -7,7 +7,8 @@ program test_sparse_direct
     use omp_lib, only : omp_set_num_threads, omp_get_max_threads, &
         omp_get_thread_limit
     use linalg_sparse, only : csr_matrix, dense_to_csr, sparse_direct_solver, &
-        sparse_direct_diagnostics, sparse_direct_solve, create_empty_csr_matrix
+        sparse_direct_diagnostics, sparse_direct_solve, &
+        create_empty_csr_matrix, matmul
     use linalg_errors, only : LA_NO_ERROR, LA_NOT_INITIALIZED_ERROR, &
         LA_MATRIX_FORMAT_ERROR, LA_POSITIVE_DEFINITE_ERROR, &
         LA_SINGULAR_MATRIX_ERROR, LA_INVALID_INPUT_ERROR, &
@@ -343,6 +344,8 @@ program test_sparse_direct
 
     call test_grid_3d()
     call test_symmetry_tolerance()
+    call test_multilevel_ordering()
+    call test_multilevel_shapes()
 
     dense(1,2) = dense(1,2)+1.0d0
     altered = dense_to_csr(dense)
@@ -455,6 +458,191 @@ contains
                 grid_solver%is_factored()) &
                 error stop 'Indefinite 3D grid was accepted'
             grid%values(last) = saved
+        end do
+    end subroutine
+
+    subroutine test_multilevel_ordering()
+        !! Check the multilevel nested-dissection ordering.
+        integer, parameter :: m = 40, order = 2*m*m
+        type(csr_matrix) :: grid, coupled
+        type(sparse_direct_solver) :: multilevel
+        real(real64) :: b(order), y(order), exact(order)
+        integer :: nodes(order), i, j, k, di, dj, other, q, row, column, &
+            status, breadth_first, fill, region_fill(2)
+
+        ! Bilinear elements with two unknowns per node. As in isotropic
+        ! elasticity, the unknowns of nodes on the same grid line are not
+        ! coupled to each other, so the rows of one node differ.
+        grid = create_empty_csr_matrix(order,order,14*order)
+        q = 1
+        do i = 1, m
+            do j = 1, m
+                do k = 1, 2
+                    row = 2*(m*(i-1)+j-1)+k
+                    nodes(row) = huge(1)-7*(m*(i-1)+j)
+                    grid%row_indices(row) = q
+                    do di = max(-1,1-i), min(1,m-i)
+                        do dj = max(-1,1-j), min(1,m-j)
+                            do other = 1, 2
+                                column = row-k+other+2*(m*di+dj)
+                                if (column == row) then
+                                    call append(grid, q, column, 12.0d0)
+                                else if (other == k) then
+                                    call append(grid, q, column, -1.0d0)
+                                else if (di*dj /= 0) then
+                                    call append(grid, q, column, 0.5d0)
+                                end if
+                            end do
+                        end do
+                    end do
+                end do
+            end do
+        end do
+        grid%row_indices(order+1) = q
+        grid%column_indices = grid%column_indices(:q-1)
+        grid%values = grid%values(:q-1)
+        exact = [(sin(real(i,real64)), i=1,order)]
+        b = matmul(grid,exact)
+
+        call multilevel%analyze(grid, status, ordering='nd', &
+            matrix_type='positive_definite')
+        call multilevel%factor(grid, status)
+        breadth_first = multilevel%factor_nonzeros()
+        do k = 1, 2
+            if (k == 1) then
+                call multilevel%analyze(grid, status, ordering='mlnd', &
+                    matrix_type='positive_definite')
+            else
+                call multilevel%analyze(grid, status, ordering='mlnd', &
+                    matrix_type='positive_definite', nodes=nodes)
+            end if
+            if (status /= LA_NO_ERROR) error stop 'Multilevel analysis failed'
+            call multilevel%factor(grid, status)
+            if (status /= LA_NO_ERROR) error stop 'Multilevel factor failed'
+            call multilevel%solve(b, y, status)
+            if (status /= LA_NO_ERROR .or. maxval(abs(y-exact)) > 1.0d-11) &
+                error stop 'Multilevel solution is inaccurate'
+            fill = multilevel%factor_nonzeros()
+            if (fill >= breadth_first) &
+                error stop 'Multilevel ordering did not reduce fill'
+        end do
+
+        ! The result must not depend on threads or an enclosing region.
+        call omp_set_num_threads(1)
+        call multilevel%analyze(grid, status, ordering='mlnd', &
+            matrix_type='positive_definite', nodes=nodes)
+        call multilevel%factor(grid, status)
+        if (multilevel%factor_nonzeros() /= fill) &
+            error stop 'Multilevel ordering depends on the thread count'
+        call omp_set_num_threads(max_threads)
+        !$omp parallel do private(multilevel, status) num_threads(2)
+        do k = 1, 2
+            call multilevel%analyze(grid, status, ordering='mlnd', &
+                matrix_type='positive_definite', nodes=nodes)
+            call multilevel%factor(grid, status)
+            region_fill(k) = multilevel%factor_nonzeros()
+        end do
+        !$omp end parallel do
+        if (any(region_fill /= fill)) &
+            error stop 'Multilevel ordering differs in a parallel region'
+
+        ! LU of an unsymmetric pattern.
+        coupled = drop_forward_coupling(grid)
+        b = matmul(coupled,exact)
+        call multilevel%analyze(coupled, status, ordering='mlnd')
+        if (status /= LA_NO_ERROR) error stop 'Unsymmetric analysis failed'
+        call multilevel%factor(coupled, status)
+        if (status /= LA_NO_ERROR) error stop 'Unsymmetric factor failed'
+        call multilevel%solve(b, y, status)
+        if (status /= LA_NO_ERROR .or. maxval(abs(y-exact)) > 1.0d-11) &
+            error stop 'Unsymmetric solution is inaccurate'
+
+        call multilevel%analyze(grid, status, ordering='nd', nodes=nodes)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'Nodes were accepted with another ordering'
+        call multilevel%analyze(grid, status, ordering='mlnd', &
+            nodes=nodes(2:))
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'Too few nodes were accepted'
+        nodes(3) = 0
+        call multilevel%analyze(grid, status, ordering='mlnd', nodes=nodes)
+        if (status /= LA_INVALID_INPUT_ERROR) &
+            error stop 'A nonpositive node was accepted'
+    end subroutine
+
+    subroutine append(m, position, column, value)
+        !! Store one coefficient and advance the position.
+        type(csr_matrix), intent(inout) :: m
+            !! Matrix with enough storage.
+        integer, intent(inout) :: position
+            !! Position to fill; the next one on output.
+        integer, intent(in) :: column
+            !! Column index.
+        real(real64), intent(in) :: value
+            !! Coefficient value.
+        m%column_indices(position) = column
+        m%values(position) = value
+        position = position+1
+    end subroutine
+
+    function drop_forward_coupling(source) result(rst)
+        !! Copy a matrix without its second superdiagonal.
+        type(csr_matrix), intent(in) :: source
+            !! Matrix to copy.
+        type(csr_matrix) :: rst
+            !! Matrix with an unsymmetric pattern.
+        integer :: i, j, q, rows
+        rows = size(source%row_indices)-1
+        rst = source
+        q = 1
+        do i = 1, rows
+            rst%row_indices(i) = q
+            do j = source%row_indices(i), source%row_indices(i+1)-1
+                if (source%column_indices(j) == i+2) cycle
+                rst%column_indices(q) = source%column_indices(j)
+                rst%values(q) = source%values(j)
+                q = q+1
+            end do
+        end do
+        rst%row_indices(rows+1) = q
+        rst%column_indices = rst%column_indices(:q-1)
+        rst%values = rst%values(:q-1)
+    end function
+
+    subroutine test_multilevel_shapes()
+        !! Order graphs with no connections, one hub, or no useful separator.
+        integer, parameter :: order = 600
+        real(real64), allocatable, dimension(:,:) :: dense
+        real(real64) :: b(order), y(order)
+        type(csr_matrix) :: m
+        type(sparse_direct_solver) :: shaped
+        integer :: i, shape_index, status
+        do shape_index = 1, 3
+            allocate(dense(order,order), source=0.0d0)
+            if (shape_index == 2) then
+                dense(1,:) = -1.0d0
+                dense(:,1) = -1.0d0
+            else if (shape_index == 3) then
+                dense = -1.0d0
+            end if
+            do i = 1, order
+                dense(i,i) = real(order,real64)
+            end do
+            b = sum(dense, dim=2)
+            m = dense_to_csr(dense)
+            deallocate(dense)
+            call shaped%analyze(m, status, ordering='mlnd', &
+                matrix_type='positive_definite')
+            if (status /= LA_NO_ERROR) error stop 'Shape analysis failed'
+            call shaped%factor(m, status)
+            if (status /= LA_NO_ERROR) error stop 'Shape factor failed'
+            ! The hub must be last: any other place fills the whole factor.
+            if (shape_index == 2 .and. &
+                shaped%factor_nonzeros() /= 2*order-1) &
+                error stop 'The hub was not ordered last'
+            call shaped%solve(b, y, status)
+            if (status /= LA_NO_ERROR .or. maxval(abs(y-1.0d0)) > 1.0d-11) &
+                error stop 'Shape solution is inaccurate'
         end do
     end subroutine
 

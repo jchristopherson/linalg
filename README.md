@@ -222,11 +222,11 @@ rejects entries that nearly cancel during assembly, so `symmetry_tolerance`
 optionally accepts differences up to that fraction of the largest matrix
 entry instead. The factors use one entry of each mirrored pair. Numerical
 factorization rejects nonpositive pivots. `ordering` is `"natural"` by
-default, `"rcm"` for reverse Cuthill-McKee, or `"nd"` for a recursive
-breadth-first-separator nested-dissection heuristic on the undirected
-structure. Alternatively, `permutation` supplies a one-based new-to-original
-permutation and cannot be combined with `ordering`. Neither heuristic
-guarantees less fill. LU accepts a
+default, `"rcm"` for reverse Cuthill-McKee, `"nd"` for nested dissection
+with breadth-first separators, or `"mlnd"` for multilevel nested dissection
+(see below). Alternatively, `permutation` supplies a one-based new-to-original
+permutation and cannot be combined with `ordering`. The heuristics do not
+guarantee less fill. LU accepts a
 `pivot_threshold` in `(0,1]`, default 1; it is not applicable to Cholesky.
 `refinement_steps` is nonnegative and defaults to one. The solver owns its
 data, and `factor_nonzeros()` reports L entries for Cholesky or L plus U
@@ -261,15 +261,54 @@ factored as dense blocks using level-3 BLAS, so its speed depends on the BLAS
 library. An optimized library such as OpenBLAS or oneMKL is strongly
 recommended. LU remains a scalar algorithm and is much slower on large
 problems. Fill and peak memory can be very large for 3D problems with either
-method. A good ordering matters as much as the kernel: on a 3D elasticity
-grid, a geometric `permutation` can halve the fill of `"nd"`. Measure factor
+method. A good ordering matters as much as the kernel, so measure factor
 nonzeros and total memory for the application.
 
+`"mlnd"` spends more time on analysis to find smaller separators than
+`"nd"`. For matrices with several unknowns per mesh node, also pass the node
+number of each row:
+
+```fortran
+call direct%analyze(coefficients, status, ordering="mlnd", &
+    matrix_type="positive_definite", nodes=node_of_row)
+```
+
+`nodes` holds positive numbers in any order; gaps are allowed, so it still
+works after constrained rows are removed. Rows with the same column indices are
+grouped automatically, so `nodes` only matters when rows of one node differ,
+for example because zero coefficients are not stored. Leave it out if the
+unknowns of a node are coupled only to each other and not to the other unknowns
+of neighboring nodes, where it can add fill.
+
+These results are for regular finite-element meshes on one four-core machine (gfortran,
+oneMKL BLAS, four threads). Times are in seconds, and entries are stored
+nonzeros of L:
+
+| Problem | Unknowns | Ordering | L entries | Analysis | Factor |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 2D scalar, 4-node | 90,601 | `nd` | 5.3 M | 0.09 | 0.04 |
+| | | `mlnd` | 4.5 M | 0.19 | 0.04 |
+| 2D elasticity, 8-node | 472,642 | `nd` | 130 M | 1.5 | 1.7 |
+| | | `mlnd` | 68 M | 1.5 | 0.7 |
+| 3D scalar, 8-node | 68,921 | `nd` | 57 M | 0.2 | 1.4 |
+| | | `mlnd` | 35 M | 0.7 | 0.7 |
+| 3D elasticity, 8-node | 255,552 | `nd` | 687 M | 1.3 | 59.7 |
+| | | `mlnd` | 466 M | 5.3 | 26.8 |
+| | | `mlnd` with `nodes` | 440 M | 1.6 | 25.1 |
+
+`"mlnd"` pays off from the first factorization in 3D and for larger 2D
+elasticity problems. For 2D problems with one unknown per node, its slower
+analysis is recovered only after several factorizations with the same pattern,
+although it still needs less memory. Finite-difference grids with 5- or
+7-point stencils gain little, because `"nd"` already finds good separators
+there: fill dropped by only 2-10% in similar tests. The ordering is the same for every run and
+number of threads.
+
 Matrix permutation, coefficient preparation, residual work, and Cholesky
-factorization use guarded OpenMP. Cholesky factors independent blocks as
-OpenMP tasks when the work justifies it. LU factorization and triangular
-solves remain serial. OpenMP runtime settings control the thread limit, and
-nested teams are avoided. Each task calls BLAS, so limit a separately threaded
+factorization use guarded OpenMP, as does the `"mlnd"` ordering. Cholesky
+factors independent blocks as OpenMP tasks when the work justifies it. LU
+factorization and triangular solves remain serial. OpenMP runtime settings
+control the thread limit, and nested teams are avoided. Each task calls BLAS, so limit a separately threaded
 BLAS (for example `OPENBLAS_NUM_THREADS=1`) if the threads compete.
 The `compact_workspace` argument of `factor` is kept for compatibility and has
 no effect, since the supernodal method does not need the array it omitted.

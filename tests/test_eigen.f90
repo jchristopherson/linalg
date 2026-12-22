@@ -8,7 +8,7 @@ module test_eigen
     use test_core
     use fortran_test_helper
     implicit none
-    private :: block_test_operator, block_test_solver
+    private :: block_test_operator, block_test_solver, create_eigen_fixture, matches_eigenvalues
 
     type, extends(linear_operator) :: block_test_operator
         !! Matrix-free diagonal operator with an optional trailing 2-by-2 block.
@@ -250,12 +250,13 @@ contains
         complex(real64), dimension(n, n) :: vmtx, x, y
         complex(real64), allocatable, dimension(:) :: vals, vals1
         complex(real64), allocatable, dimension(:,:) :: vecs
+        complex(real64), dimension(n) :: expected
         integer :: i
         logical :: rst
 
         ! Initialization
         rst = .true.
-        call create_random_array(a)
+        call create_eigen_fixture(a, expected)
         vmtx = cmplx(0.0d0, 0.0d0, real64)
 
         ! Compute the eigenvalues and eigenvectors of A
@@ -269,14 +270,15 @@ contains
 
         ! Test 1
         y = matmul(a, vecs)
-        if (.not.assert(x, y, tol = REAL64_TOL)) then
+        if (.not.all(abs(x - y) < REAL64_TOL)) then
             rst = .false.
             print '(A)', "Test Failed: Asymmetric Eigen Values Test 1"
         end if
 
         ! Compute just the eigenvalues
         call eigen(a, vals1)
-        if (.not.assert(vals, vals1, tol = REAL64_TOL)) then
+        if (.not.matches_eigenvalues(vals, expected) .or. &
+            .not.matches_eigenvalues(vals1, expected)) then
             rst = .false.
             print '(A)', "Test Failed: Asymmetric Eigen Values Test 2"
         end if
@@ -324,14 +326,24 @@ contains
         ! Local Variables
         real(real64), dimension(n, n) :: a, b
         complex(real64), dimension(n, n) :: x, y
+        complex(real64), dimension(n) :: expected
         complex(real64), allocatable, dimension(:) :: vals, vals2
         complex(real64), allocatable, dimension(:,:) :: vecs
+        integer :: i
         logical :: rst
 
         ! Initialization
         rst = .true.
-        call create_random_array(a)
-        call create_random_array(b)
+        call create_eigen_fixture(a, expected)
+        b = 0.0d0
+        do i = 1, n
+            b(i,i) = 2.0d0
+            if (i < n) then
+                b(i,i+1) = 0.25d0
+                b(i+1,i) = 0.25d0
+            end if
+        end do
+        a = matmul(b, a)
 
         ! Test 1
         call eigen(a, b, vals, rvecs = vecs)
@@ -344,19 +356,61 @@ contains
         y = matmul(b, y)
 
         ! Check
-        if (.not.assert(x, y, tol = REAL64_TOL)) then
+        if (.not.all(abs(x - y) < REAL64_TOL)) then
             rst = .false.
             print '(A)', "Test Failed: Generalized Eigen Values Test 1"
         end if
 
         ! Test 2 - Eigenvalues Only
         call eigen(a, b, vals2)
-        if (.not.assert(vals, vals2, tol = REAL64_TOL)) then
+        if (.not.matches_eigenvalues(vals, expected) .or. &
+            .not.matches_eigenvalues(vals2, expected)) then
             rst = .false.
             print '(A)', "Test Failed: Generalized Eigen Values Test 2"
         end if
 
         rst = test_eigen_csr_gmres() .and. rst
+    end function
+
+! ------------------------------------------------------------------------------
+    subroutine create_eigen_fixture(a, expected)
+        real(real64), intent(out) :: a(:,:)
+        complex(real64), intent(out) :: expected(:)
+        integer :: i, n
+        real(real64) :: diagonal
+
+        n = size(a, 1)
+        a = 0.0d0
+        ! Block upper triangular: alternating complex conjugate pairs and real eigenvalues.
+        do i = 1, n, 2
+            diagonal = real(i, real64) / real(n, real64)
+            a(i,i) = diagonal
+            if (mod(i, 4) == 1) then
+                a(i+1,i+1) = diagonal
+                a(i,i+1) = -0.5d0
+                a(i+1,i) = 0.5d0
+                expected(i) = cmplx(diagonal, 0.5d0, real64)
+                expected(i+1) = conjg(expected(i))
+            else
+                a(i+1,i+1) = diagonal + 1.0d0 / real(n, real64)
+                a(i,i+1) = 0.125d0
+                expected(i) = cmplx(diagonal, 0.0d0, real64)
+                expected(i+1) = cmplx(a(i+1,i+1), 0.0d0, real64)
+            end if
+            if (i + 2 <= n) a(i+1,i+2) = 0.125d0
+        end do
+    end subroutine
+
+    logical function matches_eigenvalues(actual, expected) result(matches)
+        complex(real64), intent(in) :: actual(:), expected(:)
+        integer :: i
+
+        matches = .false.
+        if (size(actual) /= size(expected)) return
+        do i = 1, size(expected)
+            if (count(abs(actual - expected(i)) < REAL64_TOL) /= 1) return
+        end do
+        matches = .true.
     end function
 
 ! ------------------------------------------------------------------------------

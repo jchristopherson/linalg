@@ -143,6 +143,9 @@ foreach(test_case IN ITEMS
     least_squares_rank_deficient
     rz_square
     sort_index_edges
+    eigen_asymm
+    eigen_gen
+    triangular_solve
 )
     add_test(
         NAME ${test_case}

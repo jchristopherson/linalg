@@ -27,8 +27,8 @@ $env:OMP_NUM_THREADS = '4'
 ```
 
 The executable accepts `amg`, `amg-indexed`, `amg-scatter`, `ilut`,
-`chol`, `chol-geo`, `chol-compact`, or `chol-geo-compact`. With
-`LINALG_ENABLE_MKL_PARDISO=ON`, it also accepts `pardiso` for oneMKL's
+`chol`, `chol-geo`, `chol-compact`, `chol-geo-compact`, `chol-mlnd`, or
+`chol-mlnd-nodes`. With `LINALG_ENABLE_MKL_PARDISO=ON`, it also accepts `pardiso` for oneMKL's
 positive-definite direct solver. The AMG methods
 respectively select a stored transpose, an indexed
 transpose, or scatter restriction. All use rigid-body candidates constructed
@@ -39,7 +39,9 @@ library's default one refinement step. `chol-geo` uses a benchmark-specific
 geometric nested-dissection permutation: it groups the three displacement DOFs
 at each node and recursively splits the longest coordinate axis with a
 one-node separator plane. This exploits the regular mesh and is not a general
-unstructured-mesh ordering. The `-compact` variants request the reduced
+unstructured-mesh ordering. `chol-mlnd` uses the general multilevel
+nested-dissection ordering, and `chol-mlnd-nodes` also passes it the node of
+each unknown. The `-compact` variants request the reduced
 parallel factor workspace. The benchmark reports whether that path was
 actually selected. Setup timings include ILUT factor
 construction and preconditioner copying or AMG hierarchy construction;
@@ -382,7 +384,7 @@ measurement. This single synthetic run is not a scaling or speedup guarantee.
 ### Sparse direct comparison
 
 The same executable also accepts `chol` or `lu`, followed by `natural`,
-`rcm` (default), or `nd`, for the reusable sparse direct solver:
+`rcm` (default), `nd`, or `mlnd`, for the reusable sparse direct solver:
 
 ```powershell
 .\build\gfortran-release-static\benchmarks\gmres\linalg_amg_benchmark.exe 20 chol rcm
@@ -402,8 +404,9 @@ For example, one 20-grid run (8,000 equations, 149,512 input entries) with
 RCM produced 4,842,560 Cholesky L entries and 9,685,120 LU entries. This
 illustrates fill for this particular matrix, not a general memory estimate.
 Cholesky factors groups of dense column blocks as OpenMP tasks and falls back
-to serial factorization when there is too little work. LU remains serial. The `nd` ordering uses breadth-first graph separators, which need not
-be optimal for fill or concurrency.
+to serial factorization when there is too little work. LU remains serial. The
+`nd` ordering uses breadth-first graph separators, which need not be optimal for
+fill or concurrency. `mlnd` spends more analysis time to find smaller ones.
 
 On one shared Windows machine with gfortran 16.1 Release, one OpenBLAS thread,
 `OMP_DYNAMIC=FALSE`, `OMP_THREAD_LIMIT=4`, and `OMP_MAX_ACTIVE_LEVELS=1`,

@@ -59,6 +59,7 @@ program linalg_elasticity_benchmark
         method /= 'amg-scatter' .and. method /= 'ilut' .and. &
         method /= 'chol' .and. method /= 'chol-geo' .and. &
         method /= 'chol-compact' .and. method /= 'chol-geo-compact' .and. &
+        method /= 'chol-mlnd' .and. method /= 'chol-mlnd-nodes' .and. &
         method /= 'pardiso') &
         error stop 'Unknown benchmark method'
 #ifndef LINALG_HAVE_MKL_PARDISO
@@ -179,7 +180,8 @@ program linalg_elasticity_benchmark
             write(*,'(a,i0)') 'PARDISO status: ', pardiso%backend_status()
         call require_status(status, 'PARDISO factorization')
 #endif
-    case ('chol', 'chol-geo', 'chol-compact', 'chol-geo-compact')
+    case ('chol', 'chol-geo', 'chol-compact', 'chol-geo-compact', &
+        'chol-mlnd', 'chol-mlnd-nodes')
         write(*,'(a)') 'stage: Cholesky analysis'
         flush(output_unit)
         t0 = omp_get_wtime()
@@ -191,6 +193,12 @@ program linalg_elasticity_benchmark
             call direct%analyze(a, status, permutation=permutation, &
                 matrix_type='positive_definite')
             deallocate(permutation)
+        else if (method == 'chol-mlnd') then
+            call direct%analyze(a, status, ordering='mlnd', &
+                matrix_type='positive_definite')
+        else if (method == 'chol-mlnd-nodes') then
+            call direct%analyze(a, status, ordering='mlnd', &
+                matrix_type='positive_definite', nodes=nodes)
         else
             call direct%analyze(a, status, ordering='nd', &
                 matrix_type='positive_definite')
@@ -267,7 +275,8 @@ program linalg_elasticity_benchmark
         if (status /= LA_NO_ERROR) &
             write(*,'(a,i0)') 'PARDISO status: ', pardiso%backend_status()
 #endif
-    case ('chol', 'chol-geo', 'chol-compact', 'chol-geo-compact')
+    case ('chol', 'chol-geo', 'chol-compact', 'chol-geo-compact', &
+        'chol-mlnd', 'chol-mlnd-nodes')
         allocate(x(n))
         call direct%solve(rhs, x, status)
     case ('amg', 'amg-indexed', 'amg-scatter')

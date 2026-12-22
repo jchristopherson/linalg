@@ -106,6 +106,7 @@ set(LINALG_SOURCES
     ${dir}/linalg_amg.f90
     ${dir}/kernels/linalg_sparse_kernels.f90
     ${dir}/kernels/linalg_sparse_cholesky.f90
+    ${dir}/kernels/linalg_nested_dissection.f90
     ${dir}/krylov/linalg_gmres.f90
 )
 list(APPEND LINALG_SOURCES ${QRUPDATE_SOURCES})

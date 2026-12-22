@@ -456,17 +456,24 @@ contains
         integer, parameter :: n = 200
         integer, parameter :: nrhs = 20
         real(real64), parameter :: alpha = 1.0d0
-        integer :: j
-        real(real64) :: a(n,n), b1(n,nrhs), x1(n,nrhs), check1(n,nrhs)
+        integer :: i, j
+        real(real64) :: a(n,n), b1(n,nrhs), x1(n,nrhs), check1(n,nrhs), expected(n,nrhs)
 
         ! Initialization - upper triangular systems
         rst = .true.
-        call create_random_array(a)
+        a = 0.0d0
         do j = 1, n
-            a(j+1:n,j) = 0.0d0
-            a(j,j) = 2.0d0  ! Make sure we don't have too small of diagonal
+            a(j,j) = 2.0d0
+            do i = 1, j - 1
+                a(i,j) = real(mod(i + 2*j, 7) - 3, real64) / 1000.0d0
+            end do
         end do
-        call create_random_array(b1)
+        do j = 1, nrhs
+            do i = 1, n
+                expected(i,j) = real(mod(i + j, 11) - 5, real64) / 5.0d0
+            end do
+        end do
+        b1 = matmul(a, expected)
 
         ! Compute the solution to A * X1 = B1
         x1 = solve_triangular_system(.true., .true., .false., .true., &
@@ -474,7 +481,8 @@ contains
 
         ! Verify that A * X1 = B1
         check1 = matmul(a, x1)
-        if (.not.assert(b1, check1, tol = REAL64_TOL)) then
+        if (.not.all(abs(x1 - expected) < REAL64_TOL) .or. &
+            .not.all(abs(b1 - check1) < REAL64_TOL)) then
             rst = .false.
             print '(A)', "Test Failed: Tri Matrix Solve - Test 1A"
         end if
@@ -489,15 +497,26 @@ contains
         integer, parameter :: n = 200
         integer, parameter :: nrhs = 20
         complex(real64), parameter :: alpha = (1.0d0, 0.0d0)
-        complex(real64) :: a(n,n), b1(n,nrhs), x1(n,nrhs), check1(n,nrhs)
-        real(real64) :: ar(n, n), ai(n, n)
+        integer :: i, j
+        complex(real64) :: a(n,n), b1(n,nrhs), x1(n,nrhs), check1(n,nrhs), expected(n,nrhs)
 
         ! Initialization - upper triangular systems
         rst = .true.
-        call create_random_array(ar, mtype = UPPER_TRIANGULAR_MATRIX)
-        call create_random_array(ai, mtype = UPPER_TRIANGULAR_MATRIX)
-        a = cmplx(ar, ai, real64)
-        call create_random_array(b1)
+        a = (0.0d0, 0.0d0)
+        do j = 1, n
+            a(j,j) = (2.0d0, 0.5d0)
+            do i = 1, j - 1
+                a(i,j) = cmplx(real(mod(i + 2*j, 7) - 3, real64), &
+                    real(mod(2*i + j, 7) - 3, real64), real64) / 1000.0d0
+            end do
+        end do
+        do j = 1, nrhs
+            do i = 1, n
+                expected(i,j) = cmplx(real(mod(i + j, 11) - 5, real64), &
+                    real(mod(i + 2*j, 11) - 5, real64), real64) / 5.0d0
+            end do
+        end do
+        b1 = matmul(a, expected)
 
         ! Compute the solution to A * X1 = B1
         x1 = solve_triangular_system(.true., .true., .false., .true., &
@@ -505,7 +524,8 @@ contains
 
         ! Verify that A * X1 = B1
         check1 = matmul(a, x1)
-        if (.not.assert(b1, check1, tol = REAL64_TOL)) then
+        if (.not.all(abs(x1 - expected) < REAL64_TOL) .or. &
+            .not.all(abs(b1 - check1) < REAL64_TOL)) then
             rst = .false.
             print '(A)', "Test Failed: Complex Tri Matrix Solve - Test 1A"
         end if

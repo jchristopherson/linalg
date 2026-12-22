@@ -125,6 +125,31 @@ module blas
                 !! Updated vector.
         end subroutine
 
+        pure subroutine DSYRK(uplo, trans, n, k, alpha, a, lda, beta, c, ldc)
+            !! Performs a symmetric rank-k update in real arithmetic.
+            use iso_fortran_env, only : real64
+            character, intent(in) :: uplo
+                !! Which triangle of C is referenced.
+            character, intent(in) :: trans
+                !! Whether to form A * A**T or A**T * A.
+            integer, intent(in) :: n
+                !! Order of C.
+            integer, intent(in) :: k
+                !! Rank of the update.
+            integer, intent(in) :: lda
+                !! Leading dimension of A.
+            integer, intent(in) :: ldc
+                !! Leading dimension of C.
+            real(real64), intent(in) :: alpha
+                !! Scalar multiplier for the product.
+            real(real64), intent(in) :: beta
+                !! Scalar multiplier for C.
+            real(real64), intent(in) :: a(lda,*)
+                !! Matrix operand.
+            real(real64), intent(inout) :: c(ldc,*)
+                !! Updated symmetric matrix.
+        end subroutine
+
         pure subroutine DTRSM(side, uplo, transa, diag, m, n, alpha, a, lda, b, ldb)
             !! Solves a triangular system with one right-hand side in real arithmetic.
             use iso_fortran_env, only : real64

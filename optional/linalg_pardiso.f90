@@ -46,6 +46,15 @@ module linalg_pardiso
             !! Original value positions and their symmetric counterparts.
         real(c_double), allocatable :: values(:)
             !! Values corresponding to the PARDISO CSR structure.
+        real(real64) :: symmetry_tolerance = -1.0d0
+            !! Accepted asymmetry relative to the largest matrix entry, or
+            !! negative to compare each pair of entries to roundoff.
+        integer :: positive = 0
+            !! Positive eigenvalues found by an indefinite factorization.
+        integer :: negative = 0
+            !! Negative eigenvalues found by an indefinite factorization.
+        integer :: perturbed = 0
+            !! Pivots that PARDISO replaced during factorization.
         logical :: analyzed = .false.
             !! True after a successful analysis.
         logical :: factored = .false.
@@ -76,6 +85,7 @@ module linalg_pardiso
         procedure, public :: is_analyzed => pardiso_is_analyzed
         procedure, public :: is_factored => pardiso_is_factored
         procedure, public :: backend_status => pardiso_backend_status
+        procedure, public :: eigenvalue_counts => pardiso_eigenvalue_counts
         procedure, private :: assign => pardiso_assign
         generic, public :: assignment(=) => assign
         final :: pardiso_finalize
@@ -122,11 +132,17 @@ module linalg_pardiso
     end interface
 contains
 ! ------------------------------------------------------------------------------
-subroutine pardiso_analyze(this, a, flag, matrix_type)
+subroutine pardiso_analyze(this, a, flag, matrix_type, symmetry_tolerance, &
+    scaling, matching, pivoting, pivot_perturbation)
     !! Validate and analyze a matrix. Previous aliases are invalidated.
     !! Symmetric matrices must store both triangles with matching values and
     !! all diagonal entries; CSR rows may be unsorted. Failure leaves this
     !! handle unfactored and returns a linalg status.
+    !!
+    !! oneMKL's defaults apply to every numerical option that is omitted. The
+    !! options are kept for all later factorizations. Matching and scaling are
+    !! computed from the values given here, so analyze again if the values
+    !! change enough to make them unsuitable.
     class(pardiso_solver), intent(inout) :: this
         !! Handle to replace.
     class(csr_matrix), intent(in) :: a
@@ -135,6 +151,27 @@ subroutine pardiso_analyze(this, a, flag, matrix_type)
         !! Linalg status; use BACKEND_STATUS for the raw PARDISO code.
     character(len=*), optional, intent(in) :: matrix_type
         !! 'general' (default), 'positive_definite', or 'symmetric_indefinite'.
+    real(real64), optional, intent(in) :: symmetry_tolerance
+        !! Largest accepted difference between mirrored entries, relative to
+        !! the largest entry of the matrix; finite and nonnegative. By default
+        !! each pair must match to about 100 machine epsilons of its own size.
+        !! Mirrored entries are averaged. Not valid for 'general'.
+    logical, optional, intent(in) :: scaling
+        !! Whether to scale rows and columns. By default oneMKL scales only
+        !! general matrices. Not valid for 'positive_definite'.
+    logical, optional, intent(in) :: matching
+        !! Whether to permute large entries onto or near the diagonal by
+        !! weighted matching. By default oneMKL does so only for general
+        !! matrices. Not valid for 'positive_definite'.
+    character(len=*), optional, intent(in) :: pivoting
+        !! 'bunch_kaufman' for 1-by-1 and 2-by-2 pivots (oneMKL's default), or
+        !! 'diagonal' for 1-by-1 pivots. Valid only for
+        !! 'symmetric_indefinite'.
+    integer, optional, intent(in) :: pivot_perturbation
+        !! Pivots smaller than about 10**(-PIVOT_PERTURBATION) times the matrix
+        !! norm are replaced by that size; nonnegative. oneMKL's defaults are 13
+        !! for general and 8 for indefinite matrices. Not valid for
+        !! 'positive_definite'.
     integer :: release_flag
     call this%release(release_flag)
     if (release_flag /= LA_NO_ERROR) then
@@ -142,7 +179,8 @@ subroutine pardiso_analyze(this, a, flag, matrix_type)
         return
     end if
     !$omp critical(linalg_pardiso_registry)
-    call analyze_locked(this, a, flag, matrix_type)
+    call analyze_locked(this, a, flag, matrix_type, symmetry_tolerance, &
+        scaling, matching, pivoting, pivot_perturbation)
     !$omp end critical(linalg_pardiso_registry)
 end subroutine
 
@@ -163,7 +201,8 @@ impure elemental subroutine pardiso_assign(this, other)
 end subroutine
 
 ! ------------------------------------------------------------------------------
-subroutine analyze_locked(this, a, flag, matrix_type)
+subroutine analyze_locked(this, a, flag, matrix_type, symmetry_tolerance, &
+    scaling, matching, pivoting, pivot_perturbation)
     !! Construct sorted PARDISO CSR and analyze it under the registry lock.
     class(pardiso_solver), intent(inout) :: this
         !! Handle receiving the new registry ID.
@@ -173,11 +212,21 @@ subroutine analyze_locked(this, a, flag, matrix_type)
         !! Linalg status.
     character(len=*), optional, intent(in) :: matrix_type
         !! Requested general, positive-definite, or symmetric-indefinite type.
+    real(real64), optional, intent(in) :: symmetry_tolerance
+        !! Accepted asymmetry relative to the largest entry.
+    logical, optional, intent(in) :: scaling
+        !! Whether to scale rows and columns.
+    logical, optional, intent(in) :: matching
+        !! Whether to use weighted matching.
+    character(len=*), optional, intent(in) :: pivoting
+        !! Requested pivoting method for indefinite matrices.
+    integer, optional, intent(in) :: pivot_perturbation
+        !! Negative decimal exponent of the smallest pivot.
     type(pardiso_state), pointer :: s
     integer, allocatable :: sorted(:)
     integer :: n, nnz, used, i, p, q, j, lo, hi, mid, partner, stat
-    integer(c_int64_t) :: mtype
-    real(real64) :: left, right, scale
+    integer(c_int64_t) :: mtype, iparm(64)
+    real(real64) :: scale
     flag = validate_csr_storage(a)
     if (flag /= LA_NO_ERROR) return
     n = size(a, 1)
@@ -199,6 +248,14 @@ subroutine analyze_locked(this, a, flag, matrix_type)
             return
         end select
     end if
+    call set_parameters(mtype, iparm, flag, scaling, matching, pivoting, &
+        pivot_perturbation)
+    if (flag /= LA_NO_ERROR) return
+    if (present(symmetry_tolerance)) then
+        flag = LA_INVALID_INPUT_ERROR
+        if (mtype == 11 .or. .not.ieee_is_finite(symmetry_tolerance)) return
+        if (symmetry_tolerance < 0.0d0) return
+    end if
     flag = LA_OUT_OF_MEMORY_ERROR
     if (next_id == huge(next_id)) return
     allocate(s, stat=stat)
@@ -207,6 +264,8 @@ subroutine analyze_locked(this, a, flag, matrix_type)
     next_id = next_id+1_int64
     s%n = int(n,c_int64_t)
     s%mtype = mtype
+    s%iparm = iparm
+    if (present(symmetry_tolerance)) s%symmetry_tolerance = symmetry_tolerance
     s%next => first
     first => s
     this%id = s%id
@@ -238,6 +297,7 @@ subroutine analyze_locked(this, a, flag, matrix_type)
     if (stat /= 0) return
     s%perm = 0_c_int64_t
     q = 0
+    scale = maxval(abs(a%values))
     flag = LA_MATRIX_FORMAT_ERROR
     do i = 1, n
         partner = 0
@@ -264,12 +324,7 @@ subroutine analyze_locked(this, a, flag, matrix_type)
                 if (lo > hi) return
                 s%mirror(q) = sorted(mid)
             end if
-            left = a%values(s%source(q))
-            right = a%values(s%mirror(q))
-            scale = max(abs(left),abs(right))
-            if (abs(left*0.5d0-right*0.5d0) > &
-                50.0d0*epsilon(0.0d0)*scale) return
-            s%values(q) = left
+            if (.not.load_value(s, a, q, scale)) return
         end do
         if (mtype /= 11 .and. partner == 0) return
     end do
@@ -280,6 +335,88 @@ subroutine analyze_locked(this, a, flag, matrix_type)
     flag = map_error(s)
     if (flag == LA_NO_ERROR) s%analyzed = .true.
 end subroutine
+
+! ------------------------------------------------------------------------------
+subroutine set_parameters(mtype, iparm, flag, scaling, matching, pivoting, &
+    pivot_perturbation)
+    !! Validate the numerical options and translate them to PARDISO controls.
+    integer(c_int64_t), intent(in) :: mtype
+        !! PARDISO matrix type.
+    integer(c_int64_t), intent(out) :: iparm(64)
+        !! Controls; all zero requests oneMKL's defaults.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR or LA_INVALID_INPUT_ERROR.
+    logical, optional, intent(in) :: scaling
+        !! Whether to scale rows and columns.
+    logical, optional, intent(in) :: matching
+        !! Whether to use weighted matching.
+    character(len=*), optional, intent(in) :: pivoting
+        !! Requested pivoting method for indefinite matrices.
+    integer, optional, intent(in) :: pivot_perturbation
+        !! Negative decimal exponent of the smallest pivot.
+    iparm = 0_c_int64_t
+    flag = LA_NO_ERROR
+    if (.not.(present(scaling) .or. present(matching) .or. &
+        present(pivoting) .or. present(pivot_perturbation))) return
+    flag = LA_INVALID_INPUT_ERROR
+    if (mtype == 2) return
+    ! IPARM(1) disables all defaults at once, so restate the nonzero ones.
+    iparm(1) = 1_c_int64_t
+    iparm(2) = 3_c_int64_t
+    iparm(8) = 2_c_int64_t
+    iparm(18) = -1_c_int64_t
+    if (mtype == -2) then
+        iparm(10) = 8_c_int64_t
+        iparm(21) = 1_c_int64_t
+    else
+        iparm(10) = 13_c_int64_t
+        iparm(11) = 1_c_int64_t
+        iparm(13) = 1_c_int64_t
+    end if
+    if (present(scaling)) iparm(11) = merge(1_c_int64_t,0_c_int64_t,scaling)
+    if (present(matching)) iparm(13) = merge(1_c_int64_t,0_c_int64_t,matching)
+    if (present(pivoting)) then
+        if (mtype /= -2) return
+        select case (pivoting)
+        case ('bunch_kaufman')
+            iparm(21) = 1_c_int64_t
+        case ('diagonal')
+            iparm(21) = 0_c_int64_t
+        case default
+            return
+        end select
+    end if
+    if (present(pivot_perturbation)) then
+        if (pivot_perturbation < 0) return
+        iparm(10) = int(pivot_perturbation,c_int64_t)
+    end if
+    flag = LA_NO_ERROR
+end subroutine
+
+! ------------------------------------------------------------------------------
+function load_value(s, a, q, largest) result(symmetric)
+    !! Store the average of an entry and its mirror if they agree.
+    type(pardiso_state), intent(inout) :: s
+        !! State with the source positions; receives the value.
+    class(csr_matrix), intent(in) :: a
+        !! Matrix with the analyzed layout.
+    integer, intent(in) :: q
+        !! Position in the PARDISO value array.
+    real(real64), intent(in) :: largest
+        !! Largest magnitude in the matrix.
+    logical :: symmetric
+        !! False if the entries differ by more than the tolerance.
+    real(real64) :: left, right, allowed
+    left = a%values(s%source(q))
+    right = a%values(s%mirror(q))
+    allowed = 0.5d0*s%symmetry_tolerance*largest
+    if (s%symmetry_tolerance < 0.0d0) &
+        allowed = 50.0d0*epsilon(0.0d0)*max(abs(left),abs(right))
+    ! Halving first avoids overflow.
+    symmetric = abs(left*0.5d0-right*0.5d0) <= allowed
+    s%values(q) = left
+    if (left /= right) s%values(q) = left*0.5d0+right*0.5d0
+end function
 
 ! ------------------------------------------------------------------------------
 recursive subroutine sort_row(index, column, left, right)
@@ -342,7 +479,7 @@ subroutine factor_locked(this, a, flag)
         !! Linalg status.
     type(pardiso_state), pointer :: s
     integer :: q
-    real(real64) :: left, right, scale
+    real(real64) :: scale
     s => lookup(this%id)
     flag = LA_NOT_INITIALIZED_ERROR
     if (.not.associated(s)) return
@@ -355,16 +492,16 @@ subroutine factor_locked(this, a, flag)
     if (size(a%column_indices) /= size(s%original_ja)) return
     if (any(a%row_indices /= s%original_ia)) return
     if (any(a%column_indices /= s%original_ja)) return
+    scale = maxval(abs(a%values))
     do q = 1, size(s%source)
-        left = a%values(s%source(q))
-        right = a%values(s%mirror(q))
-        scale = max(abs(left),abs(right))
-        if (abs(left*0.5d0-right*0.5d0) > &
-            50.0d0*epsilon(0.0d0)*scale) return
-        s%values(q) = left
+        if (.not.load_value(s, a, q, scale)) return
     end do
     call run_phase(s, 22_c_int64_t)
     flag = map_error(s)
+    ! Later solve phases may overwrite these outputs.
+    s%perturbed = int(s%iparm(14))
+    s%positive = int(s%iparm(22))
+    s%negative = int(s%iparm(23))
     if (flag == LA_NO_ERROR) s%factored = .true.
 end subroutine
 
@@ -572,6 +709,49 @@ function pardiso_is_factored(this) result(ready)
     if (associated(s)) ready = s%factored
     !$omp end critical(linalg_pardiso_registry)
 end function
+
+! ------------------------------------------------------------------------------
+subroutine pardiso_eigenvalue_counts(this, positive, negative, flag, perturbed)
+    !! Count the positive and negative eigenvalues of the factored symmetric
+    !! matrix. For a stiffness matrix shifted by a trial eigenvalue, NEGATIVE
+    !! is the number of eigenvalues below the shift.
+    class(pardiso_solver), intent(in) :: this
+        !! Handle factored as 'symmetric_indefinite' or 'positive_definite'.
+    integer, intent(out) :: positive
+        !! Number of positive eigenvalues, or zero on failure.
+    integer, intent(out) :: negative
+        !! Number of negative eigenvalues, or zero on failure.
+    integer, intent(out) :: flag
+        !! LA_NO_ERROR, LA_NOT_INITIALIZED_ERROR without factors, or
+        !! LA_INVALID_OPERATION_ERROR for a general matrix.
+    integer, optional, intent(out) :: perturbed
+        !! Pivots that PARDISO replaced. If this is not zero the matrix is
+        !! nearly singular and the counts may be wrong.
+    type(pardiso_state), pointer :: s
+    positive = 0
+    negative = 0
+    if (present(perturbed)) perturbed = 0
+    flag = LA_NOT_INITIALIZED_ERROR
+    !$omp critical(linalg_pardiso_registry)
+    s => lookup(this%id)
+    if (associated(s)) then
+        if (s%factored) then
+            select case (s%mtype)
+            case (2)
+                positive = int(s%n)
+                flag = LA_NO_ERROR
+            case (-2)
+                positive = s%positive
+                negative = s%negative
+                if (present(perturbed)) perturbed = s%perturbed
+                flag = LA_NO_ERROR
+            case default
+                flag = LA_INVALID_OPERATION_ERROR
+            end select
+        end if
+    end if
+    !$omp end critical(linalg_pardiso_registry)
+end subroutine
 
 ! ------------------------------------------------------------------------------
 function pardiso_backend_status(this) result(code)

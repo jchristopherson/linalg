@@ -34,6 +34,16 @@ jobs:
             version: '15'
             shared: true
           - os: ubuntu-latest
+            compiler: gcc
+            version: '15'
+            shared: false
+            pardiso: true
+          - os: ubuntu-latest
+            compiler: gcc
+            version: '15'
+            shared: true
+            pardiso: true
+          - os: ubuntu-latest
             compiler: intel
             version: '2026.0'
             shared: false
@@ -127,8 +137,17 @@ jobs:
             brew install openblas
           fi
 
-      - name: Install oneMKL (Ubuntu)
-        if: matrix.pardiso && runner.os == 'Linux'
+      - name: Install oneMKL (Ubuntu, GNU)
+        if: matrix.pardiso && runner.os == 'Linux' && matrix.compiler == 'gcc'
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mkl"
+          "$RUNNER_TEMP/mkl/bin/python" -m pip install "mkl-devel==2026.0.0"
+          echo "MKLROOT=$RUNNER_TEMP/mkl" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/mkl/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+
+      - name: Install oneMKL (Ubuntu, Intel)
+        if: matrix.pardiso && runner.os == 'Linux' && matrix.compiler == 'intel'
         shell: bash
         run: |
           sudo apt-get install -y intel-oneapi-mkl-devel-2026.0
